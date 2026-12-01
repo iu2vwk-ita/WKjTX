@@ -16,13 +16,31 @@ jobs:
     runs-on: ubuntu-latest
     if: >
       github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
       startsWith(github.event.workflow_run.head_branch, 'v')
     permissions:
       contents: write
+      actions: read
+    concurrency:
+      group: wkjtx-release-${{ github.event.workflow_run.head_branch }}
+      cancel-in-progress: false
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Verify the build commit matches the release tag
+        env:
+          RELEASE_TAG: ${{ github.event.workflow_run.head_branch }}
+          BUILD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          ref="refs/tags/$RELEASE_TAG"
+          git check-ref-format "$ref"
+          refs=$(git ls-remote --exit-code origin "$ref" "$ref^{}")
+          tag_sha=$(awk -v ref="$ref" '$2 == ref {print $1}' <<< "$refs")
+          commit_sha=$(awk -v ref="$ref^{}" '$2 == ref {print $1}' <<< "$refs")
+          test "${commit_sha:-$tag_sha}" = "$BUILD_SHA"
 
       - name: Download installer artifact
         uses: actions/download-artifact@v4

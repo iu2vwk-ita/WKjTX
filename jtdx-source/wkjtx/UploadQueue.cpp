@@ -1,11 +1,14 @@
 #include "UploadQueue.hpp"
 
+#include <algorithm>
+
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QSet>
 #include <QSaveFile>
 #include <QtGlobal>
 
@@ -20,7 +23,7 @@ QString serviceToString (UploadService s)
     case UploadService::Eqsl:    return QStringLiteral ("eqsl");
     case UploadService::ClubLog: return QStringLiteral ("clublog");
     }
-    return QStringLiteral ("qrz");
+    return {};
 }
 
 UploadService serviceFromString (QString const & s)
@@ -42,6 +45,10 @@ QJsonObject entryToJson (QueuedUpload const & e)
     o.insert ("band",        e.band);
     o.insert ("mode",        e.mode);
     o.insert ("qsoDate",     e.qsoDate.toString (Qt::ISODate));
+    if (e.service == UploadService::ClubLog) {
+        o.insert ("clubLogCallsign", e.clubLogCallsign);
+        o.insert ("clubLogAccount", e.clubLogAccount);
+    }
     o.insert ("attempts",    e.attempts);
     o.insert ("lastError",   e.lastError);
     o.insert ("lastAttempt", e.lastAttempt.isValid ()
@@ -61,6 +68,8 @@ QueuedUpload entryFromJson (QJsonObject const & o)
     e.mode        = o.value ("mode").toString ();
     e.qsoDate     = QDateTime::fromString (o.value ("qsoDate").toString (),
                                            Qt::ISODate);
+    e.clubLogCallsign = o.value ("clubLogCallsign").toString ();
+    e.clubLogAccount = o.value ("clubLogAccount").toString ();
     e.attempts    = o.value ("attempts").toInt ();
     e.lastError   = o.value ("lastError").toString ();
     auto const la = o.value ("lastAttempt").toString ();
@@ -69,11 +78,33 @@ QueuedUpload entryFromJson (QJsonObject const & o)
     return e;
 }
 
+bool readQueue (QString const & path, QJsonObject & root)
+{
+    QFile f {path};
+    if (!f.exists ()) return true;
+    if (f.open (QIODevice::ReadOnly)) {
+        auto const doc = QJsonDocument::fromJson (f.readAll ());
+        if (doc.isObject ()) {
+            root = doc.object ();
+            return true;
+        }
+    }
+    qWarning ("UploadQueue: cannot read %s; keeping the existing file", qPrintable (path));
+    return false;
+}
+
+bool isClubLog (QueuedUpload const & e)
+{
+    return e.service == UploadService::ClubLog;
+}
+
 } // namespace
 
 UploadQueue::UploadQueue (QString const & jsonPath, QObject * parent)
     : QObject {parent}
     , path_ {jsonPath}
+    , clubLogPath_ {QFileInfo {jsonPath}.dir ().filePath (
+          QFileInfo {jsonPath}.completeBaseName () + QStringLiteral (".clublog.json"))}
 {
     load ();
 }
@@ -84,7 +115,10 @@ int UploadQueue::enqueue (QueuedUpload entry)
 {
     entry.id = next_id_++;
     entries_.append (entry);
-    save ();
+    if (!save (isClubLog (entry))) {
+        entries_.removeLast ();
+        return 0;
+    }
     emit changed ();
     return entry.id;
 }
@@ -93,8 +127,11 @@ bool UploadQueue::remove (int id)
 {
     for (int i = 0; i < entries_.size (); ++i) {
         if (entries_[i].id == id) {
-            entries_.removeAt (i);
-            save ();
+            auto const entry = entries_.takeAt (i);
+            if (!save (isClubLog (entry))) {
+                entries_.insert (i, entry);
+                return false;
+            }
             emit changed ();
             return true;
         }
@@ -106,10 +143,14 @@ bool UploadQueue::markFailed (int id, QString const & error)
 {
     for (auto & e : entries_) {
         if (e.id == id) {
+            auto const old = e;
             e.attempts    += 1;
             e.lastError    = error;
             e.lastAttempt  = QDateTime::currentDateTimeUtc ();
-            save ();
+            if (!save (isClubLog (e))) {
+                e = old;
+                return false;
+            }
             emit changed ();
             return true;
         }
@@ -130,71 +171,101 @@ QVector<QueuedUpload> UploadQueue::forService (UploadService s) const
     return out;
 }
 
-void UploadQueue::clear ()
+void UploadQueue::clearFlushable ()
 {
-    if (entries_.isEmpty ()) return;
-    entries_.clear ();
-    save ();
+    auto const old = entries_;
+    entries_.erase (std::remove_if (entries_.begin (), entries_.end (),
+                     [] (QueuedUpload const & e) { return !isClubLog (e); }), entries_.end ());
+    if (entries_.size () == old.size ()) return;
+    if (!save (false)) {
+        entries_ = old;
+        return;
+    }
     emit changed ();
 }
 
 void UploadQueue::load ()
 {
-    QFileInfo fi {path_};
-    QDir {}.mkpath (fi.absolutePath ());
+    QDir {}.mkpath (QFileInfo {path_}.absolutePath ());
+    QJsonObject shared, clubLog;
+    sharedWritable_ = readQueue (path_, shared);
+    clubLogWritable_ = readQueue (clubLogPath_, clubLog);
+    next_id_ = qMax (shared.value ("nextId").toInt (1),
+                     clubLog.value ("nextId").toInt (1));
 
-    QFile f {path_};
-    if (!f.exists ()) {
-        entries_.clear ();
-        next_id_ = 1;
-        return;
+    QVector<QueuedUpload> legacyClubLog;
+    QSet<int> ids;
+    for (auto const & v : shared.value ("entries").toArray ()) {
+        auto const object = v.toObject ();
+        auto const service = object.value ("service").toString ().toLower ();
+        auto const entry = entryFromJson (object);
+        next_id_ = qMax (next_id_, entry.id + 1);
+        if (service == QLatin1String ("clublog")) {
+            legacyClubLog.append (entry);
+        } else if (service == QLatin1String ("qrz") || service == QLatin1String ("eqsl")) {
+            entries_.append (entry);
+            ids.insert (entry.id);
+        } else {
+            // Never submit unknown records to another service.
+            unknownEntries_.append (v);
+            ids.insert (entry.id);
+        }
     }
-    if (!f.open (QIODevice::ReadOnly)) {
-        qWarning ("UploadQueue: cannot open %s for reading: %s",
-                  qPrintable (path_), qPrintable (f.errorString ()));
-        entries_.clear ();
-        return;
-    }
-    QByteArray const raw = f.readAll ();
-    f.close ();
 
-    QJsonParseError err;
-    QJsonDocument const doc = QJsonDocument::fromJson (raw, &err);
-    if (err.error != QJsonParseError::NoError || !doc.isObject ()) {
-        qWarning ("UploadQueue: corrupt JSON in %s — falling back to empty queue (%s)",
-                  qPrintable (path_), qPrintable (err.errorString ()));
-        entries_.clear ();
-        next_id_ = 1;
-        return;
+    QVector<QueuedUpload> clubEntries;
+    for (auto const & v : clubLog.value ("entries").toArray ()) {
+        auto entry = entryFromJson (v.toObject ());
+        if (!isClubLog (entry)) continue;
+        clubEntries.append (entry);
+        next_id_ = qMax (next_id_, entry.id + 1);
     }
-    QJsonObject const root = doc.object ();
-    next_id_ = root.value ("nextId").toInt (1);
-    entries_.clear ();
-    for (auto const & v : root.value ("entries").toArray ())
-        entries_.append (entryFromJson (v.toObject ()));
+    for (auto const & entry : legacyClubLog) {
+        // A previous migration may have written the sidecar before interruption.
+        bool const alreadyMigrated = std::any_of (clubEntries.cbegin (), clubEntries.cend (),
+            [&] (QueuedUpload const & saved) {
+                return saved.id == entry.id && saved.adifRecord == entry.adifRecord;
+            });
+        if (!alreadyMigrated) clubEntries.append (entry);
+    }
 
-    // Be defensive: if the file carried a smaller nextId than the max
-    // existing entry id, bump so we never reuse an id.
-    for (auto const & e : entries_)
-        if (e.id >= next_id_) next_id_ = e.id + 1;
+    for (auto entry : clubEntries) {
+        // A downgraded version may have reused a Club Log id in the shared file.
+        if (ids.contains (entry.id)) entry.id = next_id_++;
+        ids.insert (entry.id);
+        entries_.append (entry);
+    }
+
+    if (!legacyClubLog.isEmpty ()) {
+        // Write the new destination first. Keep the mixed queue intact if
+        // either save fails, and make it read-only until migration can finish.
+        if (!sharedWritable_ || !save (true) || !save (false)) {
+            sharedWritable_ = false;
+            clubLogWritable_ = false;
+        }
+    }
 }
 
-void UploadQueue::save () const
+bool UploadQueue::save (bool clubLog) const
 {
+    if (clubLog ? !clubLogWritable_ : !sharedWritable_) return false;
+
     QJsonObject root;
     root.insert ("nextId", next_id_);
-    QJsonArray arr;
-    for (auto const & e : entries_) arr.append (entryToJson (e));
+    QJsonArray arr = clubLog ? QJsonArray {} : unknownEntries_;
+    for (auto const & e : entries_) {
+        if (isClubLog (e) == clubLog) arr.append (entryToJson (e));
+    }
     root.insert ("entries", arr);
 
-    QSaveFile f {path_};
-    if (!f.open (QIODevice::WriteOnly | QIODevice::Truncate)) {
+    auto const & path = clubLog ? clubLogPath_ : path_;
+    QSaveFile f {path};
+    auto const data = QJsonDocument {root}.toJson (QJsonDocument::Indented);
+    if (!f.open (QIODevice::WriteOnly) || f.write (data) != data.size () || !f.commit ()) {
         qWarning ("UploadQueue: cannot write %s: %s",
-                  qPrintable (path_), qPrintable (f.errorString ()));
-        return;
+                  qPrintable (path), qPrintable (f.errorString ()));
+        return false;
     }
-    f.write (QJsonDocument {root}.toJson (QJsonDocument::Indented));
-    f.commit ();
+    return true;
 }
 
 } // namespace wkjtx

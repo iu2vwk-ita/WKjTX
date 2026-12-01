@@ -97,7 +97,10 @@ jobs:
           # (wkjtx) has already created a `wkjtx/` folder for the WKjTX
           # modules — name collision, ld errors with "Is a directory" on
           # Linux. (Windows is unaffected because the binary is wkjtx.exe.)
+          release_tag=
+          if [ "$GITHUB_REF_TYPE" = tag ]; then release_tag="${GITHUB_REF_NAME}"; fi
           cmake -G Ninja \
+            -DWKJTX_RELEASE_TAG="$release_tag" \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/build-artifacts/hamlib" \
             -DCMAKE_INSTALL_PREFIX=/usr \
@@ -113,17 +116,18 @@ jobs:
           ninja
 
       - name: Run WKjTX unit tests
+        env:
+          QT_QPA_PLATFORM: offscreen
         run: |
           cd jtdx-source/build-wkjtx-linux
-          ctest --output-on-failure --test-dir wkjtx/tests || echo "Tests location may vary"
-        continue-on-error: true
+          ctest --no-tests=error --output-on-failure --test-dir wkjtx/tests
 
       - name: Build packages (TGZ + DEB + RPM)
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           cd jtdx-source/build-wkjtx-linux
           # Force-add TGZ alongside DEB/RPM that CMakeLists already enabled
-          cpack -G "TGZ;DEB;RPM" || cpack
+          cpack -G "TGZ;DEB;RPM"
           ls -la
 
       - name: Upload Linux artifacts (release tags)
@@ -144,7 +148,7 @@ jobs:
             jtdx-source/build-wkjtx-linux/WKJTX-*.tar.gz
             jtdx-source/build-wkjtx-linux/WKJTX-*.deb
             jtdx-source/build-wkjtx-linux/WKJTX-*.rpm
-          if-no-files-found: warn
+          if-no-files-found: error
 
       - name: Upload Linux executable (every build)
         uses: actions/upload-artifact@v4

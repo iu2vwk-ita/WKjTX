@@ -1,113 +1,104 @@
 #include "ClubLogUploader.hpp"
 
+#include <QCryptographicHash>
+#include <QDateTime>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
-#include <QUrl>
-#include <QUrlQuery>
-#include <QVariant>
+#include <QTimer>
 
-#include "AdifUtils.hpp"
+#include "UrlForm.hpp"
 
 namespace wkjtx {
 
 namespace {
 
-constexpr char kRealtimeUrl[] = "https://clublog.org/realtime.php";
+constexpr int kRequestTimeoutMs = 15000;
+constexpr int kMinimumIntervalMs = 5000;
+constexpr qint64 kRateLimitCooldownMs = 60000;
 
 } // namespace
 
 ClubLogUploader::ClubLogUploader (QObject * parent)
   : QObject {parent}
   , nam_ {new QNetworkAccessManager {this}}
-{}
+{
+  clock_.start ();
+}
 
 ClubLogUploader::~ClubLogUploader () = default;
 
-void ClubLogUploader::setCredentials (QString const & email,
-                                      QString const & password,
-                                      QString const & callsign,
-                                      QString const & apiKey)
+void ClubLogUploader::uploadAdif (int id, QString const & adifRecord,
+                                 QString const & email, QString const & password,
+                                 QString const & logCallsign, QString const & apiKey,
+                                 bool automatic)
 {
-  bool const changed = email    != email_
-                    || password != password_
-                    || callsign != logCallsign_
-                    || apiKey   != apiKey_;
-  email_       = email.trimmed ();
-  password_    = password;
-  logCallsign_ = callsign.trimmed ().toUpper ();
-  apiKey_      = apiKey.trimmed ();
-  // New credentials deserve a fresh attempt.
-  if (changed) authRejected_ = false;
-}
-
-void ClubLogUploader::setEnabled (bool on) { enabled_ = on; }
-
-void ClubLogUploader::uploadAdif (QString const & adifRecord)
-{
-  if (!enabled_) return;
-
-  QString const call = adifField (adifRecord, QStringLiteral ("CALL"));
-
-  if (authRejected_) {
-    emit uploadFailed (call,
-        tr ("Club Log: credentials rejected earlier — fix them in "
-            "Settings → Reporting before retrying"));
-    return;
-  }
-  if (email_.isEmpty () || password_.isEmpty ()
-      || logCallsign_.isEmpty () || apiKey_.isEmpty ()) {
-    emit uploadFailed (call,
-        tr ("Club Log: e-mail, password, callsign and API key are all "
-            "required"));
+  if (email.isEmpty () || password.isEmpty () || logCallsign.isEmpty () || apiKey.isEmpty ()) {
+    emit uploadFailed (id, tr ("Club Log: e-mail, password, callsign and API key are required"));
     return;
   }
 
-  QNetworkRequest req {QUrl {QString::fromLatin1 (kRealtimeUrl)}};
-  req.setHeader (QNetworkRequest::ContentTypeHeader,
-                 QStringLiteral ("application/x-www-form-urlencoded"));
-  req.setHeader (QNetworkRequest::UserAgentHeader,
-                 QStringLiteral ("WKjTX (+https://github.com/iu2vwk-ita/WKjTX)"));
+  QByteArray const credentials = urlEncodedForm ({
+      {"email", email}, {"password", password}, {"callsign", logCallsign}, {"api", apiKey}});
+  QByteArray const key = QCryptographicHash::hash (credentials, QCryptographicHash::Sha256);
+  if (rejectedCredentials_.contains (key)) {
+    emit uploadFailed (id, tr ("Club Log rejected these credentials. Correct them in Settings before retrying."));
+    return;
+  }
+  if (automatic && pausedAutomatic_.contains (key)) {
+    emit uploadFailed (id, tr ("Club Log automatic uploads are paused after a failure. Retry one QSO in Pending uploads."));
+    return;
+  }
+  if (clock_.elapsed () < nextRequestAt_) {
+    emit uploadFailed (id, tr ("Club Log: wait before retrying. For an arrears upload, export ADIF."));
+    return;
+  }
 
-  QUrlQuery body;
-  body.addQueryItem (QStringLiteral ("email"),    email_);
-  body.addQueryItem (QStringLiteral ("password"), password_);
-  body.addQueryItem (QStringLiteral ("callsign"), logCallsign_);
-  body.addQueryItem (QStringLiteral ("api"),      apiKey_);
-  body.addQueryItem (QStringLiteral ("adif"),     adifRecord);
-  QByteArray const data = body.toString (QUrl::FullyEncoded).toUtf8 ();
+  QNetworkRequest request {QUrl {QStringLiteral ("https://clublog.org/realtime.php")}};
+  request.setHeader (QNetworkRequest::ContentTypeHeader,
+                     QStringLiteral ("application/x-www-form-urlencoded"));
+  request.setHeader (QNetworkRequest::UserAgentHeader,
+                     QStringLiteral ("WKjTX (+https://github.com/iu2vwk-ita/WKjTX)"));
+#if QT_VERSION >= QT_VERSION_CHECK(5, 9, 0)
+  request.setAttribute (QNetworkRequest::RedirectPolicyAttribute,
+                        QNetworkRequest::ManualRedirectPolicy);
+#else
+  request.setAttribute (QNetworkRequest::FollowRedirectsAttribute, false);
+#endif
+  nextRequestAt_ = clock_.elapsed () + kMinimumIntervalMs;
+  QNetworkReply * reply = nam_->post (request, credentials + '&' + urlEncodedForm ({{"adif", adifRecord}}));
+  QTimer::singleShot (kRequestTimeoutMs, reply, [reply] {
+    if (reply->isRunning ()) reply->abort ();
+  });
 
-  QNetworkReply * reply = nam_->post (req, data);
-
-  connect (reply, &QNetworkReply::finished, this, [this, reply, call] {
+  connect (reply, &QNetworkReply::finished, this, [this, reply, id, key] {
     reply->deleteLater ();
-
-    int const status = reply
-        ->attribute (QNetworkRequest::HttpStatusCodeAttribute).toInt ();
-    QString const text = QString::fromUtf8 (reply->readAll ()).trimmed ();
-
-    if (status == 200) {
-      emit uploaded (call);
+    int const status = reply->attribute (QNetworkRequest::HttpStatusCodeAttribute).toInt ();
+    if (status == 200 && reply->error () == QNetworkReply::NoError) {
+      pausedAutomatic_.remove (key);
+      emit uploaded (id);
       return;
     }
 
-    // 403 means bad credentials. Club Log firewalls IPs that keep
-    // hammering with them, so stop here until the operator edits the
-    // settings.
+    pausedAutomatic_.insert (key);
     if (status == 403) {
-      authRejected_ = true;
-      emit uploadFailed (call,
-          tr ("Club Log: rejected credentials (403) — uploads disabled "
-              "until you correct them. %1").arg (text));
-      return;
-    }
-
-    if (status) {
-      emit uploadFailed (call,
-          QStringLiteral ("Club Log: HTTP %1 %2").arg (status).arg (text));
+      rejectedCredentials_.insert (key);
+      emit uploadFailed (id, tr ("Club Log: credentials or access rejected (HTTP 403). Correct the settings before retrying."));
+    } else if (status == 429) {
+      auto const retryAfter = QString::fromLatin1 (reply->rawHeader ("Retry-After")).trimmed ();
+      bool validSeconds = false;
+      qint64 const seconds = retryAfter.toLongLong (&validSeconds);
+      qint64 const delay = validSeconds && seconds > 0 && seconds < 864000
+          ? seconds * 1000
+          : QDateTime::currentDateTimeUtc ().msecsTo (QDateTime::fromString (retryAfter, Qt::RFC2822Date));
+      nextRequestAt_ = clock_.elapsed () + qMax (kRateLimitCooldownMs, delay);
+      emit uploadFailed (id, tr ("Club Log: rate limit reached (HTTP 429). Wait before retrying."));
+    } else if (reply->error () == QNetworkReply::OperationCanceledError) {
+      emit uploadFailed (id, tr ("Club Log: upload timed out. Check the log before retrying."));
+    } else if (status && status != 200) {
+      emit uploadFailed (id, tr ("Club Log: HTTP %1. Check the Club Log account before retrying.").arg (status));
     } else {
-      emit uploadFailed (call,
-          tr ("network: %1").arg (reply->errorString ()));
+      emit uploadFailed (id, tr ("Club Log network error: %1").arg (reply->errorString ()));
     }
   });
 }

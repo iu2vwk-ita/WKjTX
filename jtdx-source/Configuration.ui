@@ -872,7 +872,7 @@ quiet period when decoding is done.</string>
                <size><width>0</width><height>26</height></size>
               </property>
               <property name="toolTip">
-               <string>Open the Hamlib downloads page in your browser. Replace bin\libhamlib-5.dll manually after download.</string>
+               <string>Download and verify a newer Windows release of WKjTX with its bundled Hamlib.</string>
               </property>
               <property name="text">
                <string>Update Hamlib...</string>
@@ -3285,7 +3285,7 @@ for assessing propagation and system performance.</string>
          <item>
           <widget class="QGroupBox" name="clublog_group_box">
            <property name="toolTip">
-            <string>Club Log real-time upload. Each logged QSO is posted to clublog.org as it is made. Needs your Club Log e-mail, an application password, and an API key requested at clublog.org/need_api.php.</string>
+            <string>Club Log real-time upload. Each logged QSO is posted to clublog.org as it is made. Requires your Club Log e-mail, an application password, and an API key for WKjTX.</string>
            </property>
            <property name="title">
             <string>Club Log</string>
@@ -3396,7 +3396,7 @@ for assessing propagation and system performance.</string>
             <item row="4" column="1">
              <widget class="QLineEdit" name="clublog_api_key_edit">
               <property name="toolTip">
-               <string>Club Log API key. Request one at clublog.org/need_api.php.</string>
+               <string>Club Log API key for your WKjTX distribution. Club Log issues keys to software developers.</string>
               </property>
               <property name="echoMode">
                <enum>QLineEdit::Password</enum>

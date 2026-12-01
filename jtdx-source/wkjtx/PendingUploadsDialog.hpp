@@ -7,12 +7,14 @@
 // table refreshes live as the dispatcher flushes entries.
 
 #include <QDialog>
+#include <QVector>
 
 class QTableWidget;
 class QLabel;
 
 namespace wkjtx {
 
+struct QueuedUpload;
 class UploadQueue;
 class UploadDispatcher;
 
@@ -30,9 +32,12 @@ private slots:
     void refresh ();
     void onRetrySelected ();
     void onRetryAll ();
+    void onExportClubLog ();
     void onRemoveSelected ();
 
 private:
+    QVector<QueuedUpload> selectedEntries () const;
+
     UploadQueue *      queue_;
     UploadDispatcher * dispatcher_;
     QTableWidget *     table_;

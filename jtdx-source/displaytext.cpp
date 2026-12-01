@@ -944,7 +944,7 @@ int DisplayText::displayDecodedText(DecodedText* decodedText, QString myCall, QS
 
 
 void DisplayText::displayTransmittedText(QString text, QString myCall, QString hisCall, QString skip_tx1, QString modeTx, qint32 txFreq,
-                                         QColor color_TxMsg, QsoHistory& qsoHistory)
+                                         QColor color_TxMsg, QsoHistory& qsoHistory, QsoHistory::TxAttempt attempt)
 {
     QsoHistory::Status status = QsoHistory::S73;
     QString bg=color_TxMsg.name();
@@ -1051,7 +1051,7 @@ void DisplayText::displayTransmittedText(QString text, QString myCall, QString h
                   }
                }
             mystatus_ = status;
-            qsoHistory.message(call,status,0,param,tyyp,"","",ttime,"",txFreq,modeTx);
+            qsoHistory.message(call,status,0,param,tyyp,"","",ttime,"",txFreq,modeTx,attempt);
           }
         if (wastx_ && ttime - last_tx < 2 && hide_TX_messages_)
             appendText(t,bg,Radio::convert_dark("#000000",useDarkStyle_),0," ",Radio::convert_dark("#000000",useDarkStyle_)," ",false,false,false,false,true);

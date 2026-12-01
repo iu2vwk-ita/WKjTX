@@ -23,6 +23,7 @@ Do not override this if you intend to build an official deployable installer.")
 endif (APPLE)
 
 project (wkjtx C CXX Fortran)
+option (WKJTX_BUNDLE_CALLSIGN_DATABASES "Include optional upstream callsign databases" ON)
 
 #
 # CMake policies
@@ -44,6 +45,10 @@ if (POLICY CMP0071)
 endif (POLICY CMP0071)
 
 include (${PROJECT_SOURCE_DIR}/CMake/VersionCompute.cmake)
+set (WKJTX_RELEASE_TAG "" CACHE STRING "Expected Git tag for a release build")
+if (WKJTX_RELEASE_TAG AND NOT "${WKJTX_RELEASE_TAG}" STREQUAL "v${wsjtx_VERSION}")
+  message (FATAL_ERROR "Release tag ${WKJTX_RELEASE_TAG} does not match WKjTX version ${wsjtx_VERSION}")
+endif ()
 message (STATUS "Building ${CMAKE_PROJECT_NAME}-${wsjtx_VERSION}")
 
 #
@@ -52,7 +57,7 @@ message (STATUS "Building ${CMAKE_PROJECT_NAME}-${wsjtx_VERSION}")
 set (PROJECT_NAME "WKjTX")
 if (WIN32)
   set (PROJECT_VENDOR "WKjTX (IU2VWK) - JTDX fork (credits: Chernikov UA3DJY, Jarve ES1JA)")
-  set (PROJECT_CONTACT "IU2VWK <iu2vwk@gmail.com>")
+  set (PROJECT_CONTACT "https://iu2vwk.com/wkjtx/")
   set (PROJECT_COPYRIGHT "WKjTX additions (C) 2026 IU2VWK. JTDX (C) 2016-2022 UA3DJY/ES1JA. WSJT-X (C) 2001-2022 K1JT et al. GPL-3.0.")
 else ()
   set (PROJECT_VENDOR "WKjTX (IU2VWK) — JTDX fork (credits: Chernikov UA3DJY, Järve ES1JA)")
@@ -1395,11 +1400,13 @@ install (FILES
   cty.dat
   cty.dat_copyright.txt
   contrib/Ephemeris/JPLEPH
-  contrib/CallDB/ALLCALL7.TXT
-  contrib/CallDB/CALL3.TXT
   DESTINATION ${CMAKE_INSTALL_DATADIR}/${CMAKE_PROJECT_NAME}
   #COMPONENT runtime
   )
+if (WKJTX_BUNDLE_CALLSIGN_DATABASES)
+  install (FILES contrib/CallDB/ALLCALL7.TXT contrib/CallDB/CALL3.TXT
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/${CMAKE_PROJECT_NAME})
+endif ()
 
 #
 # Mac installer files

@@ -732,6 +732,20 @@ int newcat_get_conf2(RIG *rig, token_t token, char *val, int val_len)
  *
  */
 
+static int ftx1_band_index(freq_t freq)
+{
+    /* BS codes for FTX-1, CAT reference 2508-C. */
+    if (freq >= MHz(420) && freq <= MHz(450)) { return 14; }
+    if (freq >= MHz(144) && freq <= MHz(148)) { return 13; }
+    if (freq >= MHz(108) && freq < MHz(137)) { return 12; }
+    if (freq >= MHz(5.1675) && freq <= MHz(5.4065)) { return 2; }
+
+    if (freq >= MHz(50) && freq <= MHz(54)) { return 10; }
+
+    int band = newcat_band_index(freq);
+    return band < 10 ? band : 11; /* 70 MHz and general coverage share code 11. */
+}
+
 int newcat_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
 {
     char c;
@@ -889,7 +903,13 @@ int newcat_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
     // CAT command string for setting frequency requires that 8 digits be sent
     // including leading fill zeros
     // Call this after open to set width_frequency for later use
-    if (priv->width_frequency == 0)
+    int const ftx1 = newcat_is_rig(rig, RIG_MODEL_FTX1);
+
+    if (ftx1)
+    {
+        priv->width_frequency = 9;
+    }
+    else if (priv->width_frequency == 0)
     {
         rmode_t vfo_mode;
         newcat_get_vfo_mode(rig, vfo, &vfo_mode);
@@ -905,7 +925,30 @@ int newcat_set_freq(RIG *rig, vfo_t vfo, freq_t freq)
 
     CACHE_RESET;
 
-    if (vfo == RIG_VFO_A || vfo == RIG_VFO_MAIN)
+    if (ftx1)
+    {
+        freq_t previous;
+        int const band = ftx1_band_index(freq);
+
+        if (!rig->state.disable_yaesu_bandselect
+                && newcat_get_freq(rig, vfo, &previous) == RIG_OK
+                && band != ftx1_band_index(previous))
+        {
+            /* Some firmware rejects BS. FA/FB still sets the requested frequency. */
+            SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), "BS%c%02d%c",
+                     target_vfo, band, cat_term);
+            err = newcat_set_cmd(rig);
+            if (err != RIG_OK)
+            {
+                rig_debug(RIG_DEBUG_VERBOSE, "%s: FTX-1 band recall failed: %s\n",
+                          __func__, rigerror(err));
+            }
+            CACHE_RESET;
+        }
+
+        changing = 0; /* Never use the legacy untargeted BS/VS sequence. */
+    }
+    else if (vfo == RIG_VFO_A || vfo == RIG_VFO_MAIN)
     {
         freq_t freqA;
         rig_get_freq(rig, RIG_VFO_A, &freqA);
@@ -1299,6 +1342,7 @@ int newcat_set_mode(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
 
     /* Set width after mode has been set */
     err = newcat_set_rx_bandwidth(rig, vfo, mode, width);
+    if (newcat_is_rig(rig, RIG_MODEL_FTX1)) { RETURNFUNC(err); }
 
     // some rigs if you set mode on VFOB it will turn off split
     // so if we started in split we query split and turn it back on if needed
@@ -2370,6 +2414,14 @@ int newcat_set_split_vfo(RIG *rig, vfo_t vfo, split_t split, vfo_t tx_vfo)
         RETURNFUNC(err);
     }
 
+    if (newcat_is_rig(rig, RIG_MODEL_FTX1))
+    {
+        /* FT selects the transmitter without ST1, which can lock the SUB VFO. */
+        if (split == RIG_SPLIT_ON) { RETURNFUNC(newcat_set_tx_vfo(rig, RIG_VFO_SUB)); }
+        if (split == RIG_SPLIT_OFF) { RETURNFUNC(newcat_set_tx_vfo(rig, RIG_VFO_MAIN)); }
+        RETURNFUNC(-RIG_EINVAL);
+    }
+
     if (is_ft991)
     {
         vfo = RIG_VFO_A;
@@ -2477,6 +2529,70 @@ int newcat_get_split_vfo(RIG *rig, vfo_t vfo, split_t *split, vfo_t *tx_vfo)
     RETURNFUNC(RIG_OK);
 }
 
+/* The FTX-1 uses one offset for both clarifiers, with independent enable bits. */
+static int ftx1_clarifier_query(RIG *rig, vfo_t vfo, char *side)
+{
+    struct newcat_priv_data *priv = rig->state.priv;
+    int err = newcat_set_vfo_from_alias(rig, &vfo);
+    if (err != RIG_OK) { return err; }
+
+    *side = (vfo == RIG_VFO_SUB || vfo == RIG_VFO_B) ? '1' : '0';
+    SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), "CF%c00%c",
+             *side, cat_term);
+    err = newcat_get_cmd(rig);
+    if (err != RIG_OK) { return err; }
+
+    if (strlen(priv->ret_data) != 11 || priv->ret_data[2] != *side
+            || priv->ret_data[3] != '0' || priv->ret_data[4] != '0')
+    {
+        return -RIG_EPROTO;
+    }
+    return RIG_OK;
+}
+
+static int ftx1_set_clarifier_offset(RIG *rig, vfo_t vfo, shortfreq_t offset)
+{
+    struct newcat_priv_data *priv = rig->state.priv;
+    int err = newcat_set_vfo_from_alias(rig, &vfo);
+    if (err != RIG_OK) { return err; }
+
+    char const side = (vfo == RIG_VFO_SUB || vfo == RIG_VFO_B) ? '1' : '0';
+    shortfreq_t const limit = rig->caps->max_rit;
+    if (offset < -limit) { offset = -limit; }
+    if (offset > limit) { offset = limit; }
+    SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), "CF%c01%+05ld%c",
+             side, (long)offset, cat_term);
+    return newcat_set_cmd(rig);
+}
+
+static int ftx1_clarifier_enable(RIG *rig, vfo_t vfo, setting_t func, int *status,
+                                 int set)
+{
+    struct newcat_priv_data *priv = rig->state.priv;
+    char side;
+    int err = ftx1_clarifier_query(rig, vfo, &side);
+    if (err != RIG_OK) { return err; }
+
+    char rx = priv->ret_data[5];
+    char tx = priv->ret_data[6];
+    if ((rx != '0' && rx != '1') || (tx != '0' && tx != '1'))
+    {
+        return -RIG_EPROTO;
+    }
+
+    if (!set)
+    {
+        *status = (func == RIG_FUNC_RIT ? rx : tx) == '1';
+        return RIG_OK;
+    }
+
+    if (func == RIG_FUNC_RIT) { rx = *status ? '1' : '0'; }
+    else { tx = *status ? '1' : '0'; }
+    SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), "CF%c00%c%c000%c",
+             side, rx, tx, cat_term);
+    return newcat_set_cmd(rig);
+}
+
 int newcat_set_rit(RIG *rig, vfo_t vfo, shortfreq_t rit)
 {
     struct newcat_priv_data *priv = (struct newcat_priv_data *)rig->state.priv;
@@ -2484,6 +2600,11 @@ int newcat_set_rit(RIG *rig, vfo_t vfo, shortfreq_t rit)
     int ret;
 
     ENTERFUNC;
+
+    if (newcat_is_rig(rig, RIG_MODEL_FTX1))
+    {
+        RETURNFUNC(ftx1_set_clarifier_offset(rig, vfo, rit));
+    }
 
     if (!newcat_valid_command(rig, "RT"))
     {
@@ -2538,7 +2659,11 @@ int newcat_get_rit(RIG *rig, vfo_t vfo, shortfreq_t *rit)
     char *cmd = "IF";
 
     ENTERFUNC;
-
+    if (newcat_is_rig(rig, RIG_MODEL_FTX1))
+    {
+        err = newcat_set_vfo_from_alias(rig, &vfo);
+        if (err != RIG_OK) { RETURNFUNC(err); }
+    }
     if (vfo == RIG_VFO_B || vfo == RIG_VFO_SUB)
     {
         // OI always returns VFOB and IF always VFOA
@@ -2571,19 +2696,25 @@ int newcat_get_rit(RIG *rig, vfo_t vfo, shortfreq_t *rit)
 
     case 28: offset = 14; break;
 
+    case 30:
+        if (newcat_is_rig(rig, RIG_MODEL_FTX1)) { offset = 16; }
+        break;
+
     default: offset = 0;
     }
 
     if (offset == 0)
     {
         rig_debug(RIG_DEBUG_ERR,
-                  "%s: incorrect length of IF response, expected 27 or 28, got %du", __func__,
+                  "%s: unsupported IF/OI response length %d", __func__,
                   (int)strlen(priv->ret_data));
         RETURNFUNC(-RIG_EPROTO);
     }
 
-    retval = priv->ret_data + offset;
-    retval[5] = '\0';
+    char clarifier[6];
+    memcpy(clarifier, priv->ret_data + offset, sizeof(clarifier) - 1);
+    clarifier[sizeof(clarifier) - 1] = '\0';
+    retval = clarifier;
 
     // return the current offset even if turned off
     *rit = (shortfreq_t) atoi(retval);
@@ -2599,6 +2730,11 @@ int newcat_set_xit(RIG *rig, vfo_t vfo, shortfreq_t xit)
     int ret;
 
     ENTERFUNC;
+
+    if (newcat_is_rig(rig, RIG_MODEL_FTX1))
+    {
+        RETURNFUNC(ftx1_set_clarifier_offset(rig, vfo, xit));
+    }
 
     if (!newcat_valid_command(rig, "XT"))
     {
@@ -2654,7 +2790,11 @@ int newcat_get_xit(RIG *rig, vfo_t vfo, shortfreq_t *xit)
     char *cmd = "IF";
 
     ENTERFUNC;
-
+    if (newcat_is_rig(rig, RIG_MODEL_FTX1))
+    {
+        err = newcat_set_vfo_from_alias(rig, &vfo);
+        if (err != RIG_OK) { RETURNFUNC(err); }
+    }
     if (vfo == RIG_VFO_B || vfo == RIG_VFO_SUB)
     {
         // OI always returns VFOB and IF always VFOA
@@ -2687,19 +2827,25 @@ int newcat_get_xit(RIG *rig, vfo_t vfo, shortfreq_t *xit)
 
     case 28: offset = 14; break;
 
+    case 30:
+        if (newcat_is_rig(rig, RIG_MODEL_FTX1)) { offset = 16; }
+        break;
+
     default: offset = 0;
     }
 
     if (offset == 0)
     {
         rig_debug(RIG_DEBUG_ERR,
-                  "%s: incorrect length of IF response, expected 27 or 28, got %du", __func__,
+                  "%s: unsupported IF/OI response length %d", __func__,
                   (int)strlen(priv->ret_data));
         RETURNFUNC(-RIG_EPROTO);
     }
 
-    retval = priv->ret_data + offset;
-    retval[5] = '\0';
+    char clarifier[6];
+    memcpy(clarifier, priv->ret_data + offset, sizeof(clarifier) - 1);
+    clarifier[sizeof(clarifier) - 1] = '\0';
+    retval = clarifier;
 
     // return the offset even when turned off
     *xit = (shortfreq_t) atoi(retval);
@@ -3065,6 +3211,9 @@ int newcat_power2mW(RIG *rig, unsigned int *mwpower, float power, freq_t freq,
 
     ENTERFUNC;
 
+    /* Static caps cannot distinguish Field (battery/DC) from Optima. */
+    if (newcat_is_rig(rig, RIG_MODEL_FTX1)) { RETURNFUNC(-RIG_ENAVAIL); }
+
     rig_id = newcat_get_rigid(rig);
 
     switch (rig_id)
@@ -3151,6 +3300,9 @@ int newcat_mW2power(RIG *rig, float *power, unsigned int mwpower, freq_t freq,
     int rig_id;
 
     ENTERFUNC;
+
+    /* Static caps cannot distinguish Field (battery/DC) from Optima. */
+    if (newcat_is_rig(rig, RIG_MODEL_FTX1)) { RETURNFUNC(-RIG_ENAVAIL); }
 
     rig_id = newcat_get_rigid(rig);
 
@@ -4420,7 +4572,23 @@ int newcat_set_level(RIG *rig, vfo_t vfo, setting_t level, value_t val)
                 RETURNFUNC(-RIG_EINVAL);
             }
 
-            SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), "BS%02d%c", band, cat_term);
+            if (newcat_is_rig(rig, RIG_MODEL_FTX1))
+            {
+                switch ((hamlib_band_t)val.i)
+                {
+                case RIG_BAND_AIR: band = 12; break;
+                case RIG_BAND_144MHZ: band = 13; break;
+                case RIG_BAND_430MHZ: band = 14; break;
+                default:
+                    if (band > 10) { band = 11; }
+                }
+                SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), "BS%c%02d%c",
+                         main_sub_vfo, band, cat_term);
+            }
+            else
+            {
+                SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), "BS%02d%c", band, cat_term);
+            }
         }
 
         break;
@@ -5511,6 +5679,12 @@ int newcat_set_func(RIG *rig, vfo_t vfo, setting_t func, int status)
 
     ENTERFUNC;
 
+    if (newcat_is_rig(rig, RIG_MODEL_FTX1)
+            && (func == RIG_FUNC_RIT || func == RIG_FUNC_XIT))
+    {
+        RETURNFUNC(ftx1_clarifier_enable(rig, vfo, func, &status, 1));
+    }
+
     /* Set Main or SUB vfo */
     err = newcat_set_vfo_from_alias(rig, &vfo);
 
@@ -5870,6 +6044,12 @@ int newcat_get_func(RIG *rig, vfo_t vfo, setting_t func, int *status)
     char main_sub_vfo = '0';
 
     ENTERFUNC;
+
+    if (newcat_is_rig(rig, RIG_MODEL_FTX1)
+            && (func == RIG_FUNC_RIT || func == RIG_FUNC_XIT))
+    {
+        RETURNFUNC(ftx1_clarifier_enable(rig, vfo, func, status, 0));
+    }
 
     if (rig->caps->targetable_vfo & (RIG_TARGETABLE_MODE | RIG_TARGETABLE_TONE))
     {
@@ -7359,7 +7539,6 @@ int newcat_set_tx_vfo(RIG *rig, vfo_t tx_vfo)
             newcat_is_rig(rig, RIG_MODEL_FTDX1200) ||
             newcat_is_rig(rig, RIG_MODEL_FT991) ||
             newcat_is_rig(rig, RIG_MODEL_FTDX10) ||
-            newcat_is_rig(rig, RIG_MODEL_FTX1) ||
             newcat_is_rig(rig, RIG_MODEL_FTDX3000))
     {
         TRACE;
@@ -7378,8 +7557,21 @@ int newcat_set_tx_vfo(RIG *rig, vfo_t tx_vfo)
     rig_debug(RIG_DEBUG_TRACE, "cmd_str = %s, vfo=%s\n", priv->cmd_str,
               rig_strvfo(tx_vfo));
 
-    rig->state.tx_vfo = tx_vfo;
+    if (newcat_is_rig(rig, RIG_MODEL_FTX1))
+    {
+        priv->ret_data[0] = '\0';
+        err = newcat_set_cmd(rig);
+        if (err != RIG_OK) { RETURNFUNC(err); }
+        if (strncmp(priv->ret_data, "FT", 2) != 0 || strlen(priv->ret_data) != 4
+                || priv->ret_data[2] != p1 || priv->ret_data[3] != cat_term)
+        {
+            RETURNFUNC(-RIG_ERJCTED);
+        }
+        rig->state.tx_vfo = tx_vfo;
+        RETURNFUNC(RIG_OK);
+    }
 
+    rig->state.tx_vfo = tx_vfo;
     RETURNFUNC(newcat_set_cmd(rig));
 }
 
@@ -7676,6 +7868,85 @@ static int get_narrow(RIG *rig, vfo_t vfo)
     RETURNFUNC(narrow);
 }
 
+/* Width codes for SH (Table 5 in the FTX-1 CAT reference). */
+static const int ftx1_ssb_widths[] =
+{
+    0, 300, 400, 600, 850, 1100, 1200, 1500, 1650, 1800, 1950, 2100,
+    2250, 2400, 2450, 2500, 2600, 2700, 2800, 2900, 3000, 3200, 3500, 4000
+};
+
+static const int ftx1_digital_widths[] =
+{
+    0, 50, 100, 150, 200, 250, 300, 350, 400, 450, 500, 600,
+    800, 1200, 1400, 1700, 2000, 2400, 3000, 3200, 3500, 4000
+};
+
+static const int *ftx1_width_table(rmode_t mode, size_t *count)
+{
+    switch (mode)
+    {
+    case RIG_MODE_USB:
+    case RIG_MODE_LSB:
+        *count = sizeof(ftx1_ssb_widths) / sizeof(ftx1_ssb_widths[0]);
+        return ftx1_ssb_widths;
+
+    case RIG_MODE_CW:
+    case RIG_MODE_CWR:
+    case RIG_MODE_PKTUSB:
+    case RIG_MODE_PKTLSB:
+    case RIG_MODE_RTTY:
+    case RIG_MODE_RTTYR:
+        *count = sizeof(ftx1_digital_widths) / sizeof(ftx1_digital_widths[0]);
+        return ftx1_digital_widths;
+
+    default:
+        return NULL; /* AM/FM bandwidth is fixed by the mode. */
+    }
+}
+
+static int ftx1_set_width(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
+{
+    struct newcat_priv_data *priv = rig->state.priv;
+    size_t count;
+    const int *table = ftx1_width_table(mode, &count);
+    if (!table || width == RIG_PASSBAND_NOCHANGE) { return RIG_OK; }
+
+    size_t code = 0;
+    if (width != RIG_PASSBAND_NORMAL)
+    {
+        code = 1;
+        while (code + 1 < count && table[code] < width) { ++code; }
+    }
+    char const side = (vfo == RIG_VFO_SUB || vfo == RIG_VFO_B) ? '1' : '0';
+    SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), "SH%c0%02d%c",
+             side, (int)code, cat_term);
+    return newcat_set_cmd(rig);
+}
+
+static int ftx1_get_width(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t *width)
+{
+    struct newcat_priv_data *priv = rig->state.priv;
+    size_t count;
+    const int *table = ftx1_width_table(mode, &count);
+    if (!table) { return RIG_OK; }
+
+    char const side = (vfo == RIG_VFO_SUB || vfo == RIG_VFO_B) ? '1' : '0';
+    SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), "SH%c%c", side, cat_term);
+    int err = newcat_get_cmd(rig);
+    if (err != RIG_OK) { return err; }
+
+    char const *reply = priv->ret_data;
+    if (strlen(reply) != 7 || reply[2] != side || reply[3] != '0'
+            || reply[4] < '0' || reply[4] > '9' || reply[5] < '0' || reply[5] > '9')
+    {
+        return -RIG_EPROTO;
+    }
+    size_t const code = (reply[4] - '0') * 10 + reply[5] - '0';
+    if (code >= count) { return -RIG_EPROTO; }
+    if (code) { *width = table[code]; }
+    return RIG_OK;
+}
+
 int newcat_set_rx_bandwidth(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
 {
     struct newcat_priv_data *priv = (struct newcat_priv_data *)rig->state.priv;
@@ -7684,6 +7955,11 @@ int newcat_set_rx_bandwidth(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t width)
     char main_sub_vfo = '0';
 
     ENTERFUNC;
+
+    if (newcat_is_rig(rig, RIG_MODEL_FTX1))
+    {
+        RETURNFUNC(ftx1_set_width(rig, vfo, mode, width));
+    }
     rig_debug(RIG_DEBUG_TRACE, "%s vfo=%s, mode=%s, width=%d\n", __func__,
               rig_strvfo(vfo), rig_strrmode(mode), (int)width);
 
@@ -8713,6 +8989,11 @@ int newcat_get_rx_bandwidth(RIG *rig, vfo_t vfo, rmode_t mode, pbwidth_t *width)
     char main_sub_vfo = '0';
 
     ENTERFUNC;
+
+    if (newcat_is_rig(rig, RIG_MODEL_FTX1))
+    {
+        RETURNFUNC(ftx1_get_width(rig, vfo, mode, width));
+    }
     rig_debug(RIG_DEBUG_TRACE, "%s vfo=%s, mode=%s\n", __func__,
               rig_strvfo(vfo), rig_strrmode(mode));
 
@@ -9966,9 +10247,21 @@ int newcat_get_vfo_mode(RIG *rig, vfo_t vfo, rmode_t *vfo_mode)
 
     case 28: offset = 22; priv->width_frequency = 9; break;
 
-    default:
+    case 30:
+        if (newcat_is_rig(rig, RIG_MODEL_FTX1))
+        {
+            offset = 24;
+            priv->width_frequency = 9;
+        }
+        break;
+
+    default: break;
+    }
+
+    if (!offset)
+    {
         rig_debug(RIG_DEBUG_ERR,
-                  "%s: incorrect length of IF response, expected 27 or 28, got %d", __func__,
+                  "%s: unsupported IF/OI response length %d", __func__,
                   (int)strlen(priv->ret_data));
         RETURNFUNC(-RIG_EPROTO);
     }
@@ -10016,7 +10309,14 @@ int newcat_vfomem_toggle(RIG *rig)
     }
 
     /* copy set command */
-    SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), "%s%c", command, cat_term);
+    if (newcat_is_rig(rig, RIG_MODEL_FTX1))
+    {
+        SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), "VM000%c", cat_term);
+    }
+    else
+    {
+        SNPRINTF(priv->cmd_str, sizeof(priv->cmd_str), "%s%c", command, cat_term);
+    }
 
     rig_debug(RIG_DEBUG_TRACE, "%s: cmd_str = %s\n", __func__, priv->cmd_str);
 

@@ -1,319 +1,274 @@
 #include "UploadDispatcher.hpp"
 
+#include <algorithm>
+
+#include <QCryptographicHash>
 #include <QTimer>
 
 #include "../Configuration.hpp"
-#include "QrzUploader.hpp"
-#include "ClubLogUploader.hpp"
 #include "../eqsl.h"
+#include "ClubLogUploader.hpp"
+#include "QrzUploader.hpp"
 
 namespace wkjtx {
 
 namespace {
 
-// Rate-limit pacing between two sequential uploads during flushPending.
 constexpr int kFlushStepIntervalMs = 250;
+
+QString clubLogAccount (QString const & email)
+{
+    return QString::fromLatin1 (QCryptographicHash::hash (
+        email.trimmed ().toCaseFolded ().toUtf8 (), QCryptographicHash::Sha256).toHex ());
+}
 
 } // namespace
 
-UploadDispatcher::UploadDispatcher (Configuration * cfg,
-                                    UploadQueue * queue,
-                                    QrzUploader * qrz,
-                                    EQSL * eqsl,
-                                    ClubLogUploader * clublog,
-                                    QObject * parent)
-    : QObject   {parent}
-    , cfg_      {cfg}
-    , queue_    {queue}
-    , qrz_      {qrz}
-    , eqsl_     {eqsl}
-    , clublog_  {clublog}
+UploadDispatcher::UploadDispatcher (Configuration * cfg, UploadQueue * queue,
+                                    QrzUploader * qrz, EQSL * eqsl,
+                                    ClubLogUploader * clublog, QObject * parent)
+    : QObject {parent}
+    , cfg_ {cfg}
+    , queue_ {queue}
+    , qrz_ {qrz}
+    , eqsl_ {eqsl}
+    , clublog_ {clublog}
+    , dispatchTimer_ {new QTimer {this}}
 {
+    dispatchTimer_->setSingleShot (true);
+    connect (dispatchTimer_, &QTimer::timeout, this, &UploadDispatcher::startNext);
     if (qrz_) {
-        connect (qrz_, &QrzUploader::uploaded,
-                 this, &UploadDispatcher::onQrzOk);
-        connect (qrz_, &QrzUploader::uploadFailed,
-                 this, &UploadDispatcher::onQrzFail);
+        connect (qrz_, &QrzUploader::uploaded, this, [this] (QString const &) {
+            complete (UploadService::Qrz, active_.id);
+        });
+        connect (qrz_, &QrzUploader::uploadFailed, this, [this] (QString const &, QString const & error) {
+            complete (UploadService::Qrz, active_.id, error);
+        });
     }
     if (eqsl_) {
-        connect (eqsl_, &EQSL::uploaded,
-                 this,  &UploadDispatcher::onEqslOk);
-        connect (eqsl_, &EQSL::uploadFailed,
-                 this,  &UploadDispatcher::onEqslFail);
+        connect (eqsl_, &EQSL::uploaded, this, [this] (QString const &) {
+            complete (UploadService::Eqsl, active_.id);
+        });
+        connect (eqsl_, &EQSL::uploadFailed, this, [this] (QString const &, QString const & error) {
+            complete (UploadService::Eqsl, active_.id, error);
+        });
     }
     if (clublog_) {
-        connect (clublog_, &ClubLogUploader::uploaded,
-                 this,     &UploadDispatcher::onClubLogOk);
-        connect (clublog_, &ClubLogUploader::uploadFailed,
-                 this,     &UploadDispatcher::onClubLogFail);
+        connect (clublog_, &ClubLogUploader::uploaded, this, [this] (int id) {
+            complete (UploadService::ClubLog, id);
+        });
+        connect (clublog_, &ClubLogUploader::uploadFailed, this, [this] (int id, QString const & error) {
+            complete (UploadService::ClubLog, id, error);
+        });
     }
 }
 
 UploadDispatcher::~UploadDispatcher () = default;
 
-UploadMode UploadDispatcher::qrzMode () const
-{
-    if (!cfg_) return UploadMode::Auto;
-    // Configuration returns the enum value as int to keep its header
-    // free of wkjtx/ dependencies. Cast back at the boundary.
-    return static_cast<UploadMode> (cfg_->qrz_upload_mode ());
-}
-
-UploadMode UploadDispatcher::eqslMode () const
-{
-    if (!cfg_) return UploadMode::Auto;
-    return static_cast<UploadMode> (cfg_->eqsl_upload_mode ());
-}
-
-UploadMode UploadDispatcher::clublogMode () const
-{
-    if (!cfg_) return UploadMode::Auto;
-    return static_cast<UploadMode> (cfg_->clublog_upload_mode ());
-}
-
-bool UploadDispatcher::qrzEnabled () const
-{
-    if (!cfg_) return false;
-    return cfg_->send_to_qrz () && !cfg_->qrz_api_key ().isEmpty ();
-}
-
-bool UploadDispatcher::eqslEnabled () const
-{
-    if (!cfg_) return false;
-    return cfg_->send_to_eqsl ();
-}
-
-bool UploadDispatcher::clublogEnabled () const
-{
-    if (!cfg_ || !clublog_) return false;
-    return cfg_->send_to_clublog ()
-        && !cfg_->clublog_email ().isEmpty ()
-        && !cfg_->clublog_api_key ().isEmpty ();
-}
-
-void UploadDispatcher::onQsoAccepted (QString const & adifRecord,
-                                      QString const & callsign,
-                                      QString const & band,
-                                      QString const & mode,
+void UploadDispatcher::onQsoAccepted (QString const & adifRecord, QString const & callsign,
+                                      QString const & band, QString const & mode,
                                       QDateTime const & qsoDate)
 {
-    if (!queue_) return;
+    if (!queue_ || !cfg_) return;
 
-    if (qrzEnabled ()) {
-        enqueueFor (UploadService::Qrz, qrzMode (),
-                    adifRecord, callsign, band, mode, qsoDate);
+    QueuedUpload entry;
+    entry.adifRecord = adifRecord;
+    entry.callsign = callsign;
+    entry.band = band;
+    entry.mode = mode;
+    entry.qsoDate = qsoDate;
+
+    if (qrz_ && cfg_->send_to_qrz () && !cfg_->qrz_api_key ().isEmpty ()) {
+        entry.service = UploadService::Qrz;
+        enqueueFor (entry, static_cast<UploadMode> (cfg_->qrz_upload_mode ()));
     }
-
-    // eQSL — the legacy inline call in acceptQSO2 was removed; routing
-    // now goes through the dispatcher for Auto-mode + the queue for
-    // Manual mode / failure retry.
-    if (eqslEnabled ()) {
-        enqueueFor (UploadService::Eqsl, eqslMode (),
-                    adifRecord, callsign, band, mode, qsoDate);
+    if (eqsl_ && cfg_->send_to_eqsl ()) {
+        entry.service = UploadService::Eqsl;
+        enqueueFor (entry, static_cast<UploadMode> (cfg_->eqsl_upload_mode ()));
     }
-
-    // Club Log (v1.4.0). realtime.php is rated for operator-pace QSOs,
-    // which is exactly one call per logged contact.
-    if (clublogEnabled ()) {
-        enqueueFor (UploadService::ClubLog, clublogMode (),
-                    adifRecord, callsign, band, mode, qsoDate);
-    }
-}
-
-void UploadDispatcher::enqueueFor (UploadService service,
-                                   UploadMode mode,
-                                   QString const & adifRecord,
-                                   QString const & callsign,
-                                   QString const & band,
-                                   QString const & mode_name,
-                                   QDateTime const & qsoDate)
-{
-    QueuedUpload q;
-    q.service    = service;
-    q.adifRecord = adifRecord;
-    q.callsign   = callsign;
-    q.band       = band;
-    q.mode       = mode_name;
-    q.qsoDate    = qsoDate;
-    int const id = queue_->enqueue (q);
-
-    if (mode == UploadMode::Auto) {
-        QueuedUpload live = q;
-        live.id = id;
-        uploadEntry (live);
+    if (clublog_ && cfg_->send_to_clublog ()) {
+        entry.service = UploadService::ClubLog;
+        auto const explicitCall = cfg_->clublog_callsign ().trimmed ();
+        entry.clubLogCallsign = (explicitCall.isEmpty () ? cfg_->my_callsign () : explicitCall)
+            .trimmed ().toUpper ();
+        auto const email = cfg_->clublog_email ().trimmed ();
+        if (!email.isEmpty ()) entry.clubLogAccount = clubLogAccount (email);
+        enqueueFor (entry, static_cast<UploadMode> (cfg_->clublog_upload_mode ()));
     }
 }
 
-void UploadDispatcher::uploadEntry (QueuedUpload const & q)
+void UploadDispatcher::enqueueFor (QueuedUpload entry, UploadMode mode)
 {
-    switch (q.service) {
-    case UploadService::Qrz:     uploadViaQrz (q);     break;
-    case UploadService::Eqsl:    uploadViaEqsl (q);    break;
-    case UploadService::ClubLog: uploadViaClubLog (q); break;
+    int const id = queue_->enqueue (entry);
+    if (!id) {
+        emit serviceFailed (entry.service, entry.callsign, tr ("Cannot save the pending upload to disk."));
+    } else if (mode == UploadMode::Auto) {
+        schedule (id, true);
     }
 }
 
-void UploadDispatcher::retry (int queueId)
+QueuedUpload UploadDispatcher::queuedUpload (int id) const
 {
-    if (!queue_) return;
-    for (auto const & e : queue_->all ()) {
-        if (e.id == queueId) {
-            uploadEntry (e);
-            return;
+    if (queue_) {
+        for (auto const & entry : queue_->all ()) {
+            if (entry.id == id) return entry;
         }
     }
+    return {};
 }
 
-void UploadDispatcher::clearPending ()
+void UploadDispatcher::retry (int id)
 {
-    if (queue_) queue_->clear ();
+    if (queuedUpload (id).id) schedule (id, false);
 }
 
-void UploadDispatcher::uploadViaQrz (QueuedUpload const & q)
+void UploadDispatcher::schedule (int id, bool automatic)
 {
-    if (!qrz_ || !cfg_) return;
-    qrz_->setApiKey (cfg_->qrz_api_key ());
-    qrz_->setEnabled (true);
-    qrz_inflight_ = {q.id, true};
-    qrz_->uploadAdif (q.adifRecord);
+    if (active_.id == id || flushIds_.contains (id)) return;
+    auto const pending = std::find_if (scheduled_.begin (), scheduled_.end (),
+                                     [id] (Request const & request) { return request.id == id; });
+    if (pending != scheduled_.end ()) {
+        // A deliberate retry may resume an automatic Club Log pause.
+        pending->automatic = pending->automatic && automatic;
+        return;
+    }
+    scheduled_.append ({id, automatic});
+    if (!flushing_ && !dispatchTimer_->isActive ()) startNext ();
 }
 
-void UploadDispatcher::uploadViaEqsl (QueuedUpload const & q)
+void UploadDispatcher::startNext ()
 {
-    if (!eqsl_ || !cfg_) return;
-    eqsl_inflight_ = {q.id, true};
-    // Parameters mirror the old inline call in acceptQSO2; the
-    // dispatcher does not capture a full ADIF payload for eQSL because
-    // its upload() builds a fresh ADIF from the split fields.
-    eqsl_->upload (cfg_->eqsl_username (),
-                   cfg_->eqsl_passwd (),
-                   cfg_->eqsl_nickname (),
-                   q.callsign,
-                   q.mode,
-                   q.qsoDate,
-                   /*rpt_sent*/ QStringLiteral ("0"),
-                   q.band,
-                   /*eqslcomments*/ QString {});
+    if (active_.id) return;
+    if (flushing_) {
+        while (!flushIds_.isEmpty ()) {
+            int const id = flushIds_.first ();
+            auto const entry = queuedUpload (id);
+            if (!entry.id) {
+                flushIds_.removeFirst ();
+                continue;
+            }
+            scheduled_.erase (std::remove_if (scheduled_.begin (), scheduled_.end (),
+                [id] (Request const & request) { return request.id == id; }), scheduled_.end ());
+            uploadEntry (entry, false);
+            return;
+        }
+        flushing_ = false;
+        emit allFlushed (flushOk_, flushFailed_);
+        // The close dialog runs a nested event loop. Give it a chance to
+        // return before starting an upload outside the flush snapshot.
+        dispatchTimer_->start (0);
+        return;
+    }
+
+    while (!scheduled_.isEmpty ()) {
+        auto const request = scheduled_.takeFirst ();
+        auto const entry = queuedUpload (request.id);
+        if (!entry.id || (request.automatic && !allowsAutomatic (entry.service))) continue;
+        uploadEntry (entry, request.automatic);
+        return;
+    }
 }
 
-void UploadDispatcher::uploadViaClubLog (QueuedUpload const & q)
+bool UploadDispatcher::allowsAutomatic (UploadService service) const
 {
-    if (!clublog_ || !cfg_) return;
-    clublog_->setCredentials (cfg_->clublog_email (),
-                              cfg_->clublog_password (),
-                              cfg_->clublog_callsign ().isEmpty ()
-                                  ? cfg_->my_callsign ()
-                                  : cfg_->clublog_callsign (),
-                              cfg_->clublog_api_key ());
-    clublog_->setEnabled (true);
-    clublog_inflight_ = {q.id, true};
-    clublog_->uploadAdif (q.adifRecord);
+    if (!cfg_) return false;
+    switch (service) {
+    case UploadService::Qrz:
+        return cfg_->send_to_qrz () && cfg_->qrz_upload_mode () == static_cast<int> (UploadMode::Auto);
+    case UploadService::Eqsl:
+        return cfg_->send_to_eqsl () && cfg_->eqsl_upload_mode () == static_cast<int> (UploadMode::Auto);
+    case UploadService::ClubLog:
+        return cfg_->send_to_clublog () && cfg_->clublog_upload_mode () == static_cast<int> (UploadMode::Auto);
+    }
+    return false;
 }
 
-void UploadDispatcher::onQrzOk (QString callsign)
+void UploadDispatcher::uploadEntry (QueuedUpload const & q, bool automatic)
 {
-    if (!qrz_inflight_.valid || !queue_) return;
-    int const id = qrz_inflight_.id;
-    qrz_inflight_ = {};
-    queue_->markSuccess (id);
-    emit serviceSucceeded (UploadService::Qrz, callsign);
-    if (flushing_) { ++flush_ok_; stepFlush (); }
+    active_ = q;
+    if (cfg_) {
+        switch (q.service) {
+        case UploadService::Qrz:
+            if (!qrz_) break;
+            qrz_->setApiKey (cfg_->qrz_api_key ());
+            qrz_->setEnabled (true);
+            qrz_->uploadAdif (q.adifRecord);
+            return;
+
+        case UploadService::Eqsl:
+            if (!eqsl_) break;
+            eqsl_->upload (cfg_->eqsl_username (), cfg_->eqsl_passwd (), cfg_->eqsl_nickname (),
+                           q.callsign, q.mode, q.qsoDate, QStringLiteral ("0"), q.band, QString {});
+            return;
+
+        case UploadService::ClubLog: {
+            if (!clublog_) break;
+            auto const email = cfg_->clublog_email ().trimmed ();
+            if (q.clubLogCallsign.isEmpty () || q.clubLogAccount.isEmpty ()) {
+                complete (q.service, q.id, tr ("This entry has no verified Club Log destination. Export it as ADIF and select the correct log before uploading."));
+            } else if (q.clubLogAccount != clubLogAccount (email)) {
+                complete (q.service, q.id, tr ("The configured Club Log account has changed. Restore the original account or export the entry as ADIF."));
+            } else {
+                clublog_->uploadAdif (q.id, q.adifRecord, email, cfg_->clublog_password (),
+                                     q.clubLogCallsign, cfg_->clublog_api_key ().trimmed (), automatic);
+            }
+            return;
+        }
+        }
+    }
+    complete (q.service, q.id, tr ("Upload service is unavailable."));
 }
 
-void UploadDispatcher::onQrzFail (QString callsign, QString error)
+void UploadDispatcher::complete (UploadService service, int id, QString const & error)
 {
-    if (!qrz_inflight_.valid || !queue_) return;
-    int const id = qrz_inflight_.id;
-    qrz_inflight_ = {};
-    queue_->markFailed (id, error);
-    emit serviceFailed (UploadService::Qrz, callsign, error);
-    if (flushing_) { ++flush_fail_; stepFlush (); }
+    if (!id || active_.id != id || active_.service != service) return;
+    auto const entry = active_;
+    active_ = {};
+    // eQSL releases its current reply after emitting its result signal.
+    dispatchTimer_->start (flushing_ ? kFlushStepIntervalMs : 0);
+    QString result = error;
+    if (result.isEmpty ()) {
+        if (!queue_->markSuccess (id) && queuedUpload (id).id) {
+            result = tr ("Upload succeeded, but the queue could not be saved. Check the remote log before retrying.");
+        }
+    } else {
+        queue_->markFailed (id, result);
+    }
+
+    if (result.isEmpty ()) emit serviceSucceeded (service, entry.callsign);
+    else emit serviceFailed (service, entry.callsign, result);
+
+    if (flushing_ && flushIds_.removeOne (id)) {
+        if (result.isEmpty ()) ++flushOk_;
+        else ++flushFailed_;
+    }
 }
 
-void UploadDispatcher::onEqslOk (QString callsign)
+int UploadDispatcher::pendingFlushCount () const
 {
-    if (!eqsl_inflight_.valid || !queue_) return;
-    int const id = eqsl_inflight_.id;
-    eqsl_inflight_ = {};
-    queue_->markSuccess (id);
-    emit serviceSucceeded (UploadService::Eqsl, callsign);
-    if (flushing_) { ++flush_ok_; stepFlush (); }
-}
-
-void UploadDispatcher::onEqslFail (QString callsign, QString error)
-{
-    if (!eqsl_inflight_.valid || !queue_) return;
-    int const id = eqsl_inflight_.id;
-    eqsl_inflight_ = {};
-    queue_->markFailed (id, error);
-    emit serviceFailed (UploadService::Eqsl, callsign, error);
-    if (flushing_) { ++flush_fail_; stepFlush (); }
-}
-
-void UploadDispatcher::onClubLogOk (QString callsign)
-{
-    if (!clublog_inflight_.valid || !queue_) return;
-    int const id = clublog_inflight_.id;
-    clublog_inflight_ = {};
-    queue_->markSuccess (id);
-    emit serviceSucceeded (UploadService::ClubLog, callsign);
-    if (flushing_) { ++flush_ok_; stepFlush (); }
-}
-
-void UploadDispatcher::onClubLogFail (QString callsign, QString error)
-{
-    if (!clublog_inflight_.valid || !queue_) return;
-    int const id = clublog_inflight_.id;
-    clublog_inflight_ = {};
-    queue_->markFailed (id, error);
-    emit serviceFailed (UploadService::ClubLog, callsign, error);
-    if (flushing_) { ++flush_fail_; stepFlush (); }
+    if (!queue_) return 0;
+    return queue_->forService (UploadService::Qrz).size () + queue_->forService (UploadService::Eqsl).size ();
 }
 
 void UploadDispatcher::flushPending ()
 {
     if (flushing_ || !queue_) return;
-    flush_ids_.clear ();
-    flush_ok_ = 0;
-    flush_fail_ = 0;
-    for (auto const & e : queue_->all ()) flush_ids_.append (e.id);
-    if (flush_ids_.isEmpty ()) {
+    for (auto const & entry : queue_->all ()) {
+        if (entry.service != UploadService::ClubLog) flushIds_.append (entry.id);
+    }
+    if (flushIds_.isEmpty ()) {
         emit allFlushed (0, 0);
         return;
     }
     flushing_ = true;
-    stepFlush ();
+    flushOk_ = 0;
+    flushFailed_ = 0;
+    if (!active_.id) dispatchTimer_->start (0);
 }
 
-void UploadDispatcher::stepFlush ()
+void UploadDispatcher::clearFlushPending ()
 {
-    if (!flushing_) return;
-    if (flush_ids_.isEmpty ()) {
-        flushing_ = false;
-        emit allFlushed (flush_ok_, flush_fail_);
-        return;
-    }
-    // Pace uploads by kFlushStepIntervalMs to avoid tripping server
-    // rate limits when the queue carries dozens of entries.
-    QTimer::singleShot (kFlushStepIntervalMs, this, [this] {
-        if (flush_ids_.isEmpty ()) {
-            flushing_ = false;
-            emit allFlushed (flush_ok_, flush_fail_);
-            return;
-        }
-        int const id = flush_ids_.takeFirst ();
-        // Entry may have been removed since we snapshotted ids (manual
-        // deletion during flush). Look it up fresh; if gone, skip.
-        bool found = false;
-        for (auto const & e : queue_->all ()) {
-            if (e.id == id) {
-                uploadEntry (e);
-                found = true;
-                break;
-            }
-        }
-        if (!found) stepFlush ();
-    });
+    if (queue_) queue_->clearFlushable ();
 }
 
 } // namespace wkjtx

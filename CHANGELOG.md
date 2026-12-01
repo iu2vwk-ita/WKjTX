@@ -2,53 +2,52 @@
 
 All notable changes to WKjTX are documented in this file.
 
-The format is based on Keep a Changelog. This project follows
-semantic versioning adjusted for a fork: the `2.2.x` in the
-upstream JTDX version is preserved in internal Versions.cmake
-for code compatibility, but public releases are tagged
-`v0.1.0` → `v1.0.0` reflecting WKjTX's own delivery phases.
+This changelog follows Keep a Changelog. WKjTX release tags use
+the version defined in `jtdx-source/Versions.cmake`.
 
-## [Unreleased] — v1.4.0 — Update check · Club Log
+## [v1.5.4]
+
+- Fixed the WSPR decoder executable name and command arguments.
+- WSPR waits for its WAV file and reports decoder errors without closing WKjTX.
+- Removed the fixed-size WSPR save-path buffer.
+
+## [v1.5.3]
+
+- Added the Icom IC-7300MK2 as a separate Hamlib radio model.
+
+## [v1.5.2]
+
+- Windows clock sync requests administrator permission before querying NTP and
+  reports the result after the clock helper finishes.
+
+## [v1.5.1]
+
+- Windows startup offers to synchronize the system clock using a fresh NTP measurement.
+- Update Hamlib fetches and verifies a newer WKjTX Windows package with bundled Hamlib.
+- Fixed a decoder synchronization race that could stop the decode list from updating.
+
+## [v1.5.0] — Update check · Club Log · CAT fixes
 
 ### Added
-- **Check for updates** — *Help → Check for updates...* asks the GitHub
-  Releases API whether a newer WKjTX tag has been published, and offers
-  Download / Later / Skip this version. A second, checkable menu entry
-  (*Check for updates at startup*, on by default) runs the same check
-  once, 8 seconds after start, and stays silent unless there is
-  something newer. The portable build installs nothing and never
-  self-updates, so without this an operator stays on whatever zip they
-  first unpacked. Only one unauthenticated GET is made; nothing about
-  the station is sent.
-- **Club Log real-time upload** — Settings → Reporting → Club Log.
 
-  ![Club Log settings — Enable checkbox, E-mail, Password, Log callsign, API Key and upload mode](docs/screenshots/v1.4.0-clublog-settings.png)
+- **Check for updates** from the Help menu. Optional checks at startup share
+  any request already running. A status notice keeps radio controls available.
+- **Club Log** in Settings → Reporting. Automatic mode sends individual QSOs.
+  Manual mode keeps them in File → Upload pending QSOs. Export an ADIF file
+  from that dialog to send a backlog through Club Log.
 
-  Fill in the account e-mail, an application password, the log callsign
-  (empty = station callsign) and an API key from
-  `clublog.org/need_api.php`, and every logged QSO is posted to
-  `realtime.php` as it happens. Automatic and Manual (queue only) modes
-  work exactly as they already do for qrz.com and eQSL, and Club Log
-  entries share the same persistent pending-uploads queue, retry rows
-  and close-time prompt.
-  If Club Log answers HTTP 403 the uploader latches off until the
-  credentials are edited — their API notes warn that repeated bad-auth
-  requests get the IP firewalled.
+### Fixed
 
-### Changed
-- `UploadDispatcher` now routes three services instead of two; the
-  per-service branches in `retry()` and the queue flush collapsed into
-  a single `uploadEntry()` switch, so a fourth service is a one-line
-  addition.
-- ADIF field extraction moved out of `QrzUploader.cpp` into a shared
-  header-only `wkjtx/AdifUtils.hpp` (`adifField()`), now used by both
-  uploaders. It also handles the `<CALL:6:S>` type-suffix form, which
-  the old private helper did not.
-
-### Notes
-- New unit test `test_update_checker` locks the version-ordering rules
-  behind the update check (numeric fields, missing fields, `v` prefix,
-  `-rcN` sorting before the plain release).
+- QSO upload replies update the matching queue entry. Club Log entries keep
+  their original destination and use a separate queue file. The uploader
+  preserves form values and gives stalled requests a deadline.
+- Yaesu FTX-1 CAT uses the radio's response and command formats. The bundled
+  Hamlib also includes the IC-705 CI-V PTT handlers.
+- Windows builds carry the OpenSSL runtime used by Qt HTTPS and the DLLs
+  needed by the decoder and plugins.
+- Release builds check the tag against the compiled version. Packaging
+  requires a passing test run and release workflows verify the artifact's
+  tag and source commit.
 
 ## [v1.3.0] — 2026-06-30 — Hamlib REST API integration
 

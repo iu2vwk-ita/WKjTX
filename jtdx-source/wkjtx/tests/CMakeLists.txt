@@ -2,8 +2,8 @@
 # Run with: ctest --output-on-failure
 #
 # These tests cover the NEW modules added by WKjTX (ProfileManager,
-# AutoCall, detectors, LogRouter, QrzUploader). They do not test
-# JTDX upstream code.
+# AutoCall, detectors, LogRouter, QrzUploader) and WKjTX changes to
+# the JTDX QSO sequence.
 
 find_package (Qt5 REQUIRED COMPONENTS Test Core Network)
 
@@ -77,4 +77,13 @@ wkjtx_add_test (test_autocall_pipeline
 # updates. No network access.
 wkjtx_add_test (test_update_checker
   ../UpdateChecker.cpp
+)
+
+wkjtx_add_test (test_upload_queue
+  ../UploadQueue.cpp
+)
+
+wkjtx_add_test (test_hound_qso_history
+  ../../qsohistory.cpp
+  ../../Radio.cpp
 )

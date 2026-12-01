@@ -14,10 +14,12 @@
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QTimer>
 #include <QUrl>
 #include <QUrlQuery>
 
 #include "AdifUtils.hpp"
+#include "UrlForm.hpp"
 
 namespace wkjtx {
 
@@ -67,13 +69,13 @@ void QrzUploader::uploadAdif (QString const & adifRecord)
   req.setHeader (QNetworkRequest::UserAgentHeader,
                  QStringLiteral ("WKjTX/1.0 (+https://github.com/iu2vwk-ita/WKjTX)"));
 
-  QUrlQuery body;
-  body.addQueryItem (QStringLiteral ("KEY"),    apiKey_);
-  body.addQueryItem (QStringLiteral ("ACTION"), QStringLiteral ("INSERT"));
-  body.addQueryItem (QStringLiteral ("ADIF"),   adifRecord);
-  QByteArray const data = body.toString (QUrl::FullyEncoded).toUtf8 ();
+  QByteArray const data = urlEncodedForm ({
+      {"KEY", apiKey_}, {"ACTION", QStringLiteral ("INSERT")}, {"ADIF", adifRecord}});
 
   QNetworkReply * reply = nam_->post (req, data);
+  QTimer::singleShot (15000, reply, [reply] {
+    if (reply->isRunning ()) reply->abort ();
+  });
   QString const call = adifField (adifRecord, QStringLiteral ("CALL"));
 
   connect (reply, &QNetworkReply::finished, this, [this, reply, call] {

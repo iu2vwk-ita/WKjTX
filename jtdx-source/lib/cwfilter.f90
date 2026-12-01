@@ -9,16 +9,17 @@ subroutine cwfilter(swl,first,swlchanged)
   complex csig0(151680)
   real*4 window1(-NFILT1/2:NFILT1/2),window2(-NFILT2/2:NFILT2/2)
   character*37 msgcq25(25),msgsent37
-  integer itone(79)
+  integer itone(79), callDbStatus
   integer*1 msgbits(77)
   logical(1), intent(in) :: swl
   logical, intent(in) :: first,swlchanged
 
 !pushing callsigns from ALLCALL to memory
   if(first) then
-    open(24,file=trim(share_dir)//'/ALLCALL7.TXT',status='unknown') ! accepting Australian 7-char callsigns
+    open(24,file=trim(share_dir)//'/ALLCALL7.TXT',status='old',action='read',iostat=callDbStatus)
+    if(callDbStatus.eq.0) then
     do i=1,MAXC
-      read(24,1004,end=20) line
+      read(24,1004,end=20,err=20) line
 1004  format(a80)
       if(line(1:4).eq.'ZZZZ') exit
       if(line(1:2).eq.'//') cycle
@@ -44,6 +45,7 @@ subroutine cwfilter(swl,first,swlchanged)
       endif
     enddo
 20  close(24)
+    endif
 !print *,ncall0c,"call0c"; print *,ncalld,"calld"; print *,ncallef,"callef"; print *,ncallgh,"callgh"
 !print *,ncalli,"calli"; print *,ncallj,"callj"; print *,ncallk,"callk"; print *,ncalllm,"calllm"
 !print *,ncalln,"calln"; print *,ncallo,"callo"; print *,ncallpq,"callpq"; print *,ncallr,"callr"
@@ -52,9 +54,11 @@ subroutine cwfilter(swl,first,swlchanged)
        ncallk.lt.1 .or. ncalllm.lt.1 .or. ncalln.lt.1 .or. ncallo.lt.1 .or. ncallpq.lt.1 .or. ncallr.lt.1 .or.  &
        ncallst.lt.1 .or. ncalluv.lt.1 .or. ncallw.lt.1 .or. ncallxz.lt.1) then
       ldbvalid=.false.
-      write(*,4) 'ALLCALL7.TXT is too short or broken?','d' ! 50th position for "d"
-4     format(a36,13x,a1)
-      call flush(6)
+      if(callDbStatus.eq.0) then
+        write(*,4) 'ALLCALL7.TXT is too short or broken?','d' ! 50th position for "d"
+4       format(a36,13x,a1)
+        call flush(6)
+      endif
     endif
 
     pivalue=4.d0*atan(1.d0)

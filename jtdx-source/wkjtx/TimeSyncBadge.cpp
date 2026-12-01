@@ -29,6 +29,16 @@ TimeSyncBadge::TimeSyncBadge (QWidget * parent)
   applyStyle (0, false);
 }
 
+void TimeSyncBadge::setSyncPending (bool pending)
+{
+  setEnabled (!pending);
+  if (pending) {
+    setText (tr ("NTP: syncing…"));
+    setToolTip (tr ("Waiting for Windows permission and a clock synchronization result."));
+    applyStyle (0, false);
+  }
+}
+
 void TimeSyncBadge::setOffsetMs (qint64 ms, bool ok, QString const& errorText)
 {
   if (ok) {
@@ -44,7 +54,7 @@ void TimeSyncBadge::setOffsetMs (qint64 ms, bool ok, QString const& errorText)
     applyStyle (absMs, true);
   } else {
     setText (QStringLiteral ("NTP: ?"));
-    setToolTip (tr ("Could not reach NTP: %1\nClick to resync system clock anyway.")
+    setToolTip (tr ("Could not reach NTP: %1\nClick to retry synchronization.")
                   .arg (errorText));
     applyStyle (0, false);
   }

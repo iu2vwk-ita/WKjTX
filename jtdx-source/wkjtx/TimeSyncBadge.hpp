@@ -22,6 +22,7 @@ public:
   explicit TimeSyncBadge (QWidget * parent = nullptr);
 
 public slots:
+  void setSyncPending (bool pending);
   void setOffsetMs (qint64 ms, bool ok, QString const& errorText);
 
 signals:

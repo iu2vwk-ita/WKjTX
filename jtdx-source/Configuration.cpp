@@ -180,12 +180,12 @@
 #include "NetworkServerLookup.hpp"
 #include "JTDXMessageBox.hpp"
 #include "wkjtx/DataUpdater.hpp"
+#include "wkjtx/HamlibUpdater.hpp"
 #include "wkjtx/AdifImporter.hpp"
 #include "wkjtx/AdifExporter.hpp"
 #include "wkjtx/AdifExportDialog.hpp"
 
 #include <QDateTime>
-#include <QDesktopServices>
 #include <QNetworkAccessManager>
 
 #include "pimpl_impl.hpp"
@@ -4117,14 +4117,14 @@ void Configuration::impl::on_clublog_help_button_clicked ()
                   "   paste it here instead of your login password.\n"
                   "4. Callsign: the log to upload into. Leave empty to\n"
                   "   use your station callsign.\n"
-                  "5. API key: request one at\n"
-                  "   https://clublog.org/need_api.php\n"
+                  "5. API key: use the key for your WKjTX distribution.\n"
+                  "   Club Log issues API keys to software developers.\n"
                   "\n"
-                  "Each logged QSO is then posted to realtime.php one at\n"
-                  "a time, which is what Club Log's API expects from a\n"
-                  "logging program. If Club Log answers 403 (wrong\n"
-                  "credentials) WKjTX stops uploading until you correct\n"
-                  "them here - repeated 403s get your IP firewalled.\n"
+                  "Automatic sends QSOs individually as you log them.\n"
+                  "Manual keeps them in File - Upload pending QSOs.\n"
+                  "Use ADIF export there to upload a backlog to Club Log.\n"
+                  "If Club Log replies with 403, correct the credentials\n"
+                  "before retrying.\n"
                   "\n"
                   "Password and API key are stored in your WKjTX.ini in\n"
                   "plaintext, same as the eQSL password. Do not share\n"
@@ -5543,11 +5543,7 @@ void Configuration::impl::on_update_data_push_button_clicked ()
 
 void Configuration::impl::on_update_hamlib_push_button_clicked ()
 {
-  // Hamlib directory listing: open in the user's default browser so
-  // they can pick the latest build. Manual DLL swap instructions are
-  // in the tooltip and LEGGIMI.txt of the portable distribution.
-  QDesktopServices::openUrl
-    (QUrl {"https://sourceforge.net/projects/jtdx/files/hamlib/"});
+  wkjtx::startHamlibUpdate (this, data_update_nam_);
 }
 
 void Configuration::impl::data_update_file_started (QString const& filename)

@@ -2,6 +2,7 @@
 #define WKJTX_TIME_SYNC_HPP
 
 #include <QObject>
+#include <QElapsedTimer>
 #include <QString>
 #include <QHostAddress>
 
@@ -31,6 +32,7 @@ public:
   // Kick off a query. Only one query may be in flight per instance.
   void query (QString const& host = QStringLiteral ("pool.ntp.org"),
               quint16 port = 123);
+  void cancel ();
 
 signals:
   // offsetMs: (server - client) in milliseconds when ok == true.
@@ -38,7 +40,6 @@ signals:
   void finished (qint64 offsetMs, bool ok, QString const& errorText);
 
 private slots:
-  void onLookup (int id);
   void onReadyRead ();
   void onTimeout ();
 
@@ -51,6 +52,7 @@ private:
   QHostAddress server_;
   quint16      port_   {123};
   qint64       t1_unix_ms_ {0};
+  QElapsedTimer round_trip_;
   int          lookup_id_  {-1};
   bool         in_flight_  {false};
 
@@ -71,25 +73,23 @@ class TimeSyncManager : public QObject
 
 public:
   explicit TimeSyncManager (QObject * parent = nullptr);
+  ~TimeSyncManager () override;
 
   // Fire an immediate query and arm the auto-refresh timer.
   void startAutoRefresh (int intervalMs = 5 * 60 * 1000);
   void queryNow ();
+  void queryAfterClockChange ();
 
   qint64  lastOffsetMs () const { return last_offset_ms_; }
   bool    lastOk       () const { return last_ok_; }
   QString lastError    () const { return last_error_; }
 
-  // Set the system clock by applying offsetMs via an elevated
-  // PowerShell Set-Date call. This bypasses Windows Time service
-  // configuration (which is often broken / unconfigured on user
-  // machines) and steps the clock directly by the measured NTP
-  // offset.
-  //
-  // Returns true on successful elevated launch; UAC refusal returns
-  // false. The actual clock change happens synchronously inside the
-  // elevated child process.
-  static bool elevatedSyncSystemClock (qint64 offsetMs);
+#ifdef Q_OS_WIN
+  // Starts a clock-only helper through the Windows administrator consent flow.
+  static bool hasAdministratorAccess ();
+  static int runClockSyncHelper ();
+  void startSystemClockSync (quintptr ownerWindow);
+#endif
 
   // One-time elevated reconfiguration of Windows Time Service:
   // point it at pool.ntp.org, set SpecialPollInterval to 600 s
@@ -110,6 +110,7 @@ public:
 
 signals:
   void offsetUpdated (qint64 offsetMs, bool ok, QString const& errorText);
+  void systemClockSyncFinished (bool ok, QString const& status);
 
 private slots:
   void onFinished (qint64 offsetMs, bool ok, QString const& errorText);
@@ -117,6 +118,9 @@ private slots:
 private:
   SntpClient * client_  {nullptr};
   QTimer     * refresh_ {nullptr};
+#ifdef Q_OS_WIN
+  void * clock_process_ {nullptr};
+#endif
   qint64 last_offset_ms_ {0};
   bool   last_ok_        {false};
   QString last_error_;

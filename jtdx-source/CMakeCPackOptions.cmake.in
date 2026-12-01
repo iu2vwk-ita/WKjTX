@@ -13,7 +13,12 @@ set (CPACK_PACKAGE_INSTALL_DIRECTORY ${CPACK_PACKAGE_NAME})
 endif()
 set (CPACK_PACKAGE_EXECUTABLES wkjtx "@PROJECT_NAME@")
 set (CPACK_CREATE_DESKTOP_LINKS wkjtx)
-set (CPACK_STRIP_FILES TRUE)
+# Keep the same Windows executables in the installer and portable ZIP.
+if ("@CMAKE_SYSTEM_NAME@" STREQUAL "Windows")
+  set (CPACK_STRIP_FILES FALSE)
+else ()
+  set (CPACK_STRIP_FILES TRUE)
+endif ()
 
 #
 # components
@@ -23,8 +28,6 @@ set (CPACK_STRIP_FILES TRUE)
 #set (CPACK_COMPONENT_RUNTIME_DESCRIPTION "@WSJTX_DESCRIPTION_SUMMARY@")
 
 if (CPACK_GENERATOR MATCHES "NSIS")
-  set (CPACK_STRIP_FILES FALSE)	# breaks Qt packaging on Windows
-
   if("@CMAKE_SIZEOF_VOID_P@" EQUAL 8)
   set (CPACK_NSIS_INSTALL_ROOT "C:\\WKjTX64")
   else()

@@ -1,9 +1,12 @@
 #include "TimeSync.hpp"
 
 #include <QByteArray>
+#include <QCoreApplication>
 #include <QDateTime>
+#include <QDir>
 #include <QHostInfo>
 #include <QSettings>
+#include <QStringList>
 #include <QTimer>
 #include <QUdpSocket>
 
@@ -15,6 +18,32 @@
 namespace wkjtx {
 
 namespace {
+
+#ifdef Q_OS_WIN
+enum ClockSyncResult
+{
+  ClockChanged = 0,
+  ClockAlreadyClose,
+  ClockNotElevated,
+  ClockNtpUnavailable,
+  ClockOffsetTooLarge,
+  ClockWriteFailed
+};
+
+bool applyClockOffset (qint64 offsetMs)
+{
+  // SetSystemTime enables the process's Windows clock privilege while it writes.
+  FILETIME current {};
+  GetSystemTimeAsFileTime (&current);
+  ULARGE_INTEGER time {};
+  time.LowPart = current.dwLowDateTime;
+  time.HighPart = current.dwHighDateTime;
+  time.QuadPart = static_cast<quint64> (static_cast<qint64> (time.QuadPart) + offsetMs * 10000);
+  FILETIME const target {time.LowPart, time.HighPart};
+  SYSTEMTIME utc {};
+  return FileTimeToSystemTime (&target, &utc) && SetSystemTime (&utc);
+}
+#endif
 
 quint64 unixMsToNtp64 (qint64 unixMs)
 {
@@ -69,7 +98,8 @@ void SntpClient::query (QString const& host, quint16 port)
   port_      = port;
 
   // Async DNS lookup; Qt invokes our lambda on resolution.
-  QHostInfo::lookupHost (host, this, [this] (QHostInfo const& info) {
+  lookup_id_ = QHostInfo::lookupHost (host, this, [this] (QHostInfo const& info) {
+    lookup_id_ = -1;
     if (info.error () != QHostInfo::NoError || info.addresses ().isEmpty ()) {
       emit finished (0, false, tr ("DNS lookup failed: %1").arg (info.errorString ()));
       in_flight_ = false;
@@ -88,9 +118,13 @@ void SntpClient::query (QString const& host, quint16 port)
   });
 }
 
-void SntpClient::onLookup (int)
+void SntpClient::cancel ()
 {
-  // unused placeholder retained from earlier signal/slot attempt.
+  if (lookup_id_ >= 0) {
+    QHostInfo::abortHostLookup (lookup_id_);
+    lookup_id_ = -1;
+  }
+  cleanup ();
 }
 
 void SntpClient::cleanup ()
@@ -111,6 +145,14 @@ void SntpClient::cleanup ()
 void SntpClient::sendPacket ()
 {
   socket_ = new QUdpSocket (this);
+  QHostAddress const local {server_.protocol () == QAbstractSocket::IPv6Protocol
+      ? QHostAddress::AnyIPv6 : QHostAddress::AnyIPv4};
+  if (!socket_->bind (local, 0)) {
+    QString const error = socket_->errorString ();
+    cleanup ();
+    emit finished (0, false, tr ("Could not open the NTP socket: %1").arg (error));
+    return;
+  }
   connect (socket_, &QUdpSocket::readyRead, this, &SntpClient::onReadyRead);
 
   timeout_ = new QTimer (this);
@@ -122,6 +164,7 @@ void SntpClient::sendPacket ()
   pkt[0] = static_cast<char> (0x1B);   // LI=0, VN=3, Mode=3 (client)
 
   t1_unix_ms_ = QDateTime::currentMSecsSinceEpoch ();
+  round_trip_.start ();
   writeBigEndian64 (pkt, 40, unixMsToNtp64 (t1_unix_ms_));
 
   qint64 written = socket_->writeDatagram (pkt, server_, port_);
@@ -138,22 +181,37 @@ void SntpClient::onReadyRead ()
   while (socket_->hasPendingDatagrams ()) {
     QByteArray pkt;
     pkt.resize (static_cast<int> (socket_->pendingDatagramSize ()));
-    socket_->readDatagram (pkt.data (), pkt.size ());
-    if (pkt.size () < 48) continue;
+    QHostAddress sender;
+    quint16 senderPort = 0;
+    if (socket_->readDatagram (pkt.data (), pkt.size (), &sender, &senderPort) < 48
+        || sender != server_ || senderPort != port_
+        || readBigEndian64 (pkt, 24) != unixMsToNtp64 (t1_unix_ms_)) continue;
 
     qint64 t4 = QDateTime::currentMSecsSinceEpoch ();
-    qint64 t2 = ntp64ToUnixMs (readBigEndian64 (pkt, 32));  // server receive
-    qint64 t3 = ntp64ToUnixMs (readBigEndian64 (pkt, 40));  // server transmit
-
-    quint8 liVnMode = static_cast<quint8> (pkt.at (0));
-    int mode = liVnMode & 0x07;
-    if (mode != 4 || t2 == 0 || t3 == 0) {
+    quint64 const serverReceive = readBigEndian64 (pkt, 32);
+    quint64 const serverTransmit = readBigEndian64 (pkt, 40);
+    quint8 const liVnMode = static_cast<quint8> (pkt.at (0));
+    int const leap = liVnMode >> 6;
+    int const version = (liVnMode >> 3) & 0x07;
+    int const mode = liVnMode & 0x07;
+    quint8 const stratum = static_cast<quint8> (pkt.at (1));
+    if (leap == 3 || (version != 3 && version != 4) || mode != 4
+        || stratum < 1 || stratum > 15 || serverReceive == 0 || serverTransmit == 0) {
       emit finished (0, false, tr ("Malformed NTP response."));
       cleanup ();
       return;
     }
 
-    qint64 offsetMs = ((t2 - t1_unix_ms_) + (t3 - t4)) / 2;
+    qint64 const elapsed = round_trip_.elapsed ();
+    qint64 const receiveMs = ntp64ToUnixMs (serverReceive);
+    qint64 const sendMs = ntp64ToUnixMs (serverTransmit);
+    if (elapsed > 1500 || qAbs (t4 - t1_unix_ms_ - elapsed) > 100
+        || sendMs < receiveMs || sendMs - receiveMs > elapsed + 2) {
+      cleanup ();
+      emit finished (0, false, tr ("NTP timing was inconsistent or too slow."));
+      return;
+    }
+    qint64 const offsetMs = ((receiveMs - t1_unix_ms_) + (sendMs - t4)) / 2;
     emit finished (offsetMs, true, QString ());
     cleanup ();
     return;
@@ -190,6 +248,12 @@ void TimeSyncManager::queryNow ()
   client_->query (QStringLiteral ("pool.ntp.org"));
 }
 
+void TimeSyncManager::queryAfterClockChange ()
+{
+  client_->cancel ();
+  queryNow ();
+}
+
 void TimeSyncManager::onFinished (qint64 offsetMs, bool ok, QString const& err)
 {
   last_offset_ms_ = ok ? offsetMs : 0;
@@ -223,20 +287,119 @@ QString const AUTO_SYNC_KEY = QStringLiteral ("timesync/auto_enabled");
 
 } // anon
 
-bool TimeSyncManager::elevatedSyncSystemClock (qint64 offsetMs)
+#ifdef Q_OS_WIN
+bool TimeSyncManager::hasAdministratorAccess ()
+{
+  HANDLE token = nullptr;
+  if (!OpenProcessToken (GetCurrentProcess (), TOKEN_QUERY, &token)) return false;
+  TOKEN_ELEVATION elevation {};
+  DWORD bytes = 0;
+  bool const elevated = GetTokenInformation (token, TokenElevation, &elevation, sizeof (elevation), &bytes)
+      && elevation.TokenIsElevated != 0;
+  CloseHandle (token);
+  return elevated;
+}
+
+int TimeSyncManager::runClockSyncHelper ()
+{
+  // This entry point runs before the main window, configuration and radio start.
+  if (!hasAdministratorAccess ()) return ClockNotElevated;
+  SntpClient client;
+  QStringList const servers {QStringLiteral ("pool.ntp.org"),
+                             QStringLiteral ("time.windows.com"),
+                             QStringLiteral ("time.cloudflare.com")};
+  int next = 0;
+  auto tryNext = [&] {
+    if (next == servers.size ()) {
+      QCoreApplication::exit (ClockNtpUnavailable);
+      return;
+    }
+    client.query (servers.at (next++));
+  };
+  connect (&client, &SntpClient::finished, &client, [&] (qint64 offset, bool ok, QString const&) {
+    if (!ok) {
+      QTimer::singleShot (0, &client, tryNext);
+      return;
+    }
+    if (offset < -86400000 || offset > 86400000) {
+      QCoreApplication::exit (ClockOffsetTooLarge);
+    } else if (offset >= -10 && offset <= 10) {
+      QCoreApplication::exit (ClockAlreadyClose);
+    } else {
+      QCoreApplication::exit (applyClockOffset (offset) ? ClockChanged : ClockWriteFailed);
+    }
+  });
+  QTimer::singleShot (0, &client, tryNext);
+  QTimer::singleShot (15000, &client, [] { QCoreApplication::exit (ClockNtpUnavailable); });
+  return QCoreApplication::exec ();
+}
+
+void TimeSyncManager::startSystemClockSync (quintptr ownerWindow)
+{
+  auto const executable = QDir::toNativeSeparators (QCoreApplication::applicationFilePath ()).toStdWString ();
+  auto const workingDir = QDir::toNativeSeparators (QCoreApplication::applicationDirPath ()).toStdWString ();
+  SHELLEXECUTEINFOW request {};
+  request.cbSize = sizeof (request);
+  request.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+  request.hwnd = reinterpret_cast<HWND> (ownerWindow);
+  request.lpVerb = L"runas";
+  request.lpFile = executable.c_str ();
+  request.lpDirectory = workingDir.c_str ();
+  request.lpParameters = L"--sync-system-clock";
+  request.nShow = SW_HIDE;
+  if (!ShellExecuteExW (&request) || !request.hProcess) {
+    DWORD const error = GetLastError ();
+    if (request.hProcess) CloseHandle (request.hProcess);
+    emit systemClockSyncFinished (false, error == ERROR_CANCELLED
+        ? tr ("Administrator permission was declined. The clock was not changed.")
+        : tr ("Could not start the administrator clock helper (Windows error %1).").arg (error));
+    return;
+  }
+
+  clock_process_ = request.hProcess;
+  auto * poll = new QTimer {this};
+  connect (poll, &QTimer::timeout, this, [this, poll] {
+    DWORD const wait = WaitForSingleObject (clock_process_, 0);
+    if (wait == WAIT_TIMEOUT) return;
+    poll->stop ();
+    poll->deleteLater ();
+    DWORD result = ~DWORD {0};
+    if (wait == WAIT_OBJECT_0) GetExitCodeProcess (clock_process_, &result);
+    CloseHandle (clock_process_);
+    clock_process_ = nullptr;
+
+    switch (result) {
+      case ClockChanged:
+        emit systemClockSyncFinished (true, tr ("Windows clock synchronized."));
+        break;
+      case ClockAlreadyClose:
+        emit systemClockSyncFinished (true, tr ("Clock checked. The offset was within 10 ms."));
+        break;
+      case ClockNotElevated:
+        emit systemClockSyncFinished (false, tr ("The clock helper did not receive administrator permission."));
+        break;
+      case ClockNtpUnavailable:
+        emit systemClockSyncFinished (false, tr ("No usable NTP reply. The clock was not changed."));
+        break;
+      case ClockOffsetTooLarge:
+        emit systemClockSyncFinished (false, tr ("The NTP difference exceeds one day. Check the Windows date and time first."));
+        break;
+      case ClockWriteFailed:
+        emit systemClockSyncFinished (false, tr ("Windows refused to set the system clock."));
+        break;
+      default:
+        emit systemClockSyncFinished (false, tr ("The administrator clock helper exited unexpectedly."));
+        break;
+    }
+  });
+  poll->start (200);
+}
+#endif
+
+TimeSyncManager::~TimeSyncManager ()
 {
 #ifdef Q_OS_WIN
-  // PowerShell Set-Date steps the system clock directly by the offset
-  // we measured over SNTP. This does NOT depend on Windows Time
-  // service being configured or running — it bypasses w32tm entirely
-  // by calling the Win32 SetSystemTime API from inside the elevated
-  // PowerShell process.
-  QString const psCmd = QStringLiteral (
-      "Set-Date (Get-Date).AddMilliseconds(%1)").arg (offsetMs);
-  return runElevatedPowerShell (psCmd);
-#else
-  Q_UNUSED (offsetMs);
-  return false;
+  if (clock_process_) CloseHandle (clock_process_);
 #endif
 }
 

@@ -58,7 +58,8 @@ subroutine multimode_decoder(params)
   character(len=6) :: hisgrid !, mygrid,
   save
 
-  logical newdat65,newdat9,nagainjt9,nagainjt9s,nagainjt10,swlchanged,lowrms,fileExists
+  logical newdat65,newdat9,nagainjt9,nagainjt9s,nagainjt10,swlchanged,lowrms
+  integer lock_unit, lock_status
 
 !character(10) dat, tim1, tim2, zon
 !real(8) :: timer1,timer2 ! milliseconds
@@ -2473,17 +2474,17 @@ endif
 
 800 continue
 
-write(*,1010) avexdt,ncandall
+  ! Publish the idle gate before the GUI can request another decode.
+  ! The decoder creates the gate; the GUI removes it to request work.
+  open(newunit=lock_unit,file=trim(temp_dir)//'/.lock',status='new',action='write',iostat=lock_status)
+  if(lock_status.ne.0) error stop 'Cannot create the decoder lock file'
+  close(lock_unit,iostat=lock_status)
+  if(lock_status.ne.0) error stop 'Cannot close the decoder lock file'
+
+  write(*,1010) avexdt,ncandall
 1010 format('<DecodeFinished><avexdt>',f6.2,'<ncand>',i5)
   call flush(6)
   if(params%lforcesync .and. nFT8decd.eq.0) avexdt=0. ! reset value to let correct sliding in decoder
-!  close(13)
-
-  do i=1,1000
-    inquire(file=trim(temp_dir)//'/.lock',exist=fileExists)
-    if(fileExists) return ! ready to exit from decoder, Decode button hung up issue
-    call sleep_msec(1)
-  enddo
 
   return
 

@@ -22,7 +22,7 @@ subroutine jt9a()
   character*80 mykey
   type(dec_data), pointer, volatile :: shared_data !also makes target volatile
   type(params_block) :: local_params
-  logical fileExists
+  logical lockExists, quitRequested
 
 ! Multiple instances:
   i0 = len(trim(shm_key))
@@ -39,18 +39,16 @@ subroutine jt9a()
 
   i1=attach_jtdxjt9()
 
-10 inquire(file=trim(temp_dir)//'/.lock',exist=fileExists)
-  if(fileExists) then
-!     call sleep_msec(100)
-     call sleep_msec(10)
-     go to 10
-  endif
-
-
-  inquire(file=trim(temp_dir)//'/.quit',exist=fileExists)
-  if(fileExists) then
+10 inquire(file=trim(temp_dir)//'/.lock',exist=lockExists)
+  inquire(file=trim(temp_dir)//'/.quit',exist=quitRequested)
+  if(quitRequested) then
      i1=detach_jtdxjt9()
      go to 999
+  endif
+
+  if(lockExists) then
+     call sleep_msec(10)
+     go to 10
   endif
   if(i1.eq.999999) stop                  !Silence compiler warning
 
@@ -111,10 +109,7 @@ subroutine jt9a()
   call multimode_decoder(local_params)
 !  call timer('decoder ',1)
 
-100 inquire(file=trim(temp_dir)//'/.lock',exist=fileExists)
-  if(fileExists) go to 10
-  call sleep_msec(100)
-  go to 100
+  go to 10
 
 999 continue
 !    call timer('decoder ',101)

@@ -85,6 +85,8 @@
 #include <QHBoxLayout>
 #include <QInputDialog>
 #include <QMessageBox>
+#include <QMenu>
+#include <QToolButton>
 
 #include "ui_mainwindow.h"
 #include "moc_mainwindow.cpp"
@@ -260,7 +262,6 @@ MainWindow::MainWindow(bool multiple, QSettings * settings, QSharedMemory *shdme
   m_oldFreeMsgIndex {0},
   m_ft8threads {0},
   m_acceptUDP {1},
-  m_lastCallingFreq {1500},
   m_saveWav {0},
   m_callMode {2},
   m_ft8Sensitivity {0},
@@ -519,64 +520,101 @@ MainWindow::MainWindow(bool multiple, QSettings * settings, QSharedMemory *shdme
                                              + QStringLiteral (" - ") + err, 8000);
              });
   }
-  // v1.4.0: GitHub release check. Portable builds never self-update, so
-  // without this a user stays on whatever zip they first unpacked.
+  // Show update results without taking focus from the radio controls.
   {
-    m_updateChecker = new wkjtx::UpdateChecker {version (), this};
-    connect (m_updateChecker, &wkjtx::UpdateChecker::updateAvailable,
-             this, [this] (QString tag, QString url, QString notes,
-                           bool userInitiated) {
-                 Q_UNUSED (notes);
-                 // The automatic check honours a per-version mute; an
-                 // explicit menu request always talks.
-                 if (!userInitiated
-                     && m_settings->value ("UpdateSkipVersion", "").toString () == tag) {
-                     return;
-                 }
-                 JTDXMessageBox mb;
-                 mb.setIcon (QMessageBox::Information);
-                 mb.setWindowTitle (tr ("WKjTX update available"));
-                 mb.setText (tr ("WKjTX %1 is available — you are running %2.")
-                             .arg (tag).arg (version ()));
-                 mb.setInformativeText (tr ("Downloads are on the GitHub "
-                                            "releases page."));
-                 auto * dl   = mb.addButton (tr ("Download"), QMessageBox::AcceptRole);
-                 auto * skip = mb.addButton (tr ("Skip this version"),
-                                             QMessageBox::DestructiveRole);
-                 mb.addButton (tr ("Later"), QMessageBox::RejectRole);
-                 mb.setDefaultButton (dl);
-                 mb.exec ();
-                 if (mb.clickedButton () == dl) {
-                     QDesktopServices::openUrl (QUrl {url});
-                 } else if (mb.clickedButton () == skip) {
-                     m_settings->setValue ("UpdateSkipVersion", tag);
-                 }
-             });
-    connect (m_updateChecker, &wkjtx::UpdateChecker::upToDate,
-             this, [this] (QString current, bool userInitiated) {
-                 if (!userInitiated) return;   // silent on startup
-                 JTDXMessageBox::information_message (this,
-                     tr ("Check for updates"),
-                     tr ("WKjTX %1 is the latest release.").arg (current));
-             });
-    connect (m_updateChecker, &wkjtx::UpdateChecker::checkFailed,
-             this, [this] (QString error, bool userInitiated) {
-                 writeToALLTXT ("Update check failed: " + error);
-                 if (!userInitiated) return;
-                 JTDXMessageBox::warning_message (this,
-                     tr ("Check for updates"),
-                     tr ("Update check failed: %1").arg (error));
-             });
+    auto * checker = new wkjtx::UpdateChecker {version (), this};
+    auto * startupCheck = new QTimer {checker};
+    startupCheck->setSingleShot (true);
+    auto * feedbackTimer = new QTimer {checker};
+    feedbackTimer->setSingleShot (true);
 
-    bool const autoCheck = m_settings->value ("UpdateCheckOnStartup", true).toBool ();
-    ui->actionAuto_update_check->setChecked (autoCheck);
-    if (autoCheck) {
-        // Delayed so the check never competes with audio device setup
-        // and the first decode cycle.
-        QTimer::singleShot (8000, this, [this] {
-            if (m_updateChecker) m_updateChecker->check (false);
-        });
-    }
+    auto * notice = new QToolButton {statusBar ()};
+    notice->setAutoRaise (true);
+    notice->setFocusPolicy (Qt::NoFocus);
+    notice->setPopupMode (QToolButton::InstantPopup);
+    statusBar ()->addPermanentWidget (notice);
+    notice->hide ();
+    connect (feedbackTimer, &QTimer::timeout, notice, &QToolButton::hide);
+
+    auto * releaseMenu = new QMenu {tr ("WKjTX update"), notice};
+    auto * download = releaseMenu->addAction (tr ("Download"));
+    auto * later = releaseMenu->addAction (tr ("Later"));
+    auto * skip = releaseMenu->addAction (tr ("Skip this version"));
+    ui->menuHelp->addMenu (releaseMenu);
+    releaseMenu->menuAction ()->setVisible (false);
+
+    auto clearNotice = [notice, releaseMenu] {
+      notice->hide ();
+      releaseMenu->menuAction ()->setVisible (false);
+    };
+    connect (download, &QAction::triggered, this, [download, clearNotice] {
+      QDesktopServices::openUrl (download->data ().toUrl ());
+      clearNotice ();
+    });
+    connect (later, &QAction::triggered, this, clearNotice);
+    connect (skip, &QAction::triggered, this, [this, skip, clearNotice] {
+      m_settings->setValue ("UpdateSkipVersion", skip->data ());
+      clearNotice ();
+    });
+
+    auto showFeedback = [notice, releaseMenu, feedbackTimer] (
+        QString const & text, QString const & detail, int duration) {
+      feedbackTimer->stop ();
+      releaseMenu->menuAction ()->setVisible (false);
+      notice->setMenu (nullptr);
+      notice->setText (text);
+      notice->setToolTip (detail);
+      notice->show ();
+      if (duration > 0) feedbackTimer->start (duration);
+    };
+
+    auto * autoAction = ui->actionAuto_update_check;
+    autoAction->setChecked (m_settings->value ("UpdateCheckOnStartup", true).toBool ());
+    connect (autoAction, &QAction::toggled, this, [this] (bool checked) {
+      m_settings->setValue ("UpdateCheckOnStartup", checked);
+    });
+    connect (startupCheck, &QTimer::timeout, this, [this, checker, autoAction] {
+      if (m_valid && autoAction->isChecked ()) checker->check (false);
+    });
+    startupCheck->start (8000);
+
+    connect (ui->actionCheck_for_updates, &QAction::triggered, this,
+             [this, checker, startupCheck, showFeedback] {
+      startupCheck->stop ();
+      showFeedback (tr ("Checking for updates…"), tr ("Checking GitHub for updates"), 0);
+      checker->check (true);
+    });
+    connect (checker, &wkjtx::UpdateChecker::updateAvailable, this,
+             [this, autoAction, download, skip, notice, releaseMenu, feedbackTimer] (
+                 QString tag, QString url, QString, bool userInitiated) {
+      if (!m_valid || (!userInitiated && (!autoAction->isChecked ()
+          || m_settings->value ("UpdateSkipVersion").toString () == tag))) {
+        return;
+      }
+      feedbackTimer->stop ();
+      download->setData (QUrl {url});
+      skip->setData (tag);
+      notice->setText (tr ("Update available"));
+      notice->setToolTip (tr ("WKjTX %1 is available. You are running %2.")
+                          .arg (tag, version ()));
+      notice->setMenu (releaseMenu);
+      releaseMenu->menuAction ()->setVisible (true);
+      notice->show ();
+    });
+    connect (checker, &wkjtx::UpdateChecker::upToDate, this,
+             [this, showFeedback] (QString current, bool userInitiated) {
+      if (m_valid && userInitiated) {
+        showFeedback (tr ("Up to date"), tr ("No newer release than WKjTX %1.").arg (current), 8000);
+      }
+    });
+    connect (checker, &wkjtx::UpdateChecker::checkFailed, this,
+             [this, showFeedback] (QString error, bool userInitiated) {
+      if (!m_valid) return;
+      writeToALLTXT ("Update check failed: " + error);
+      if (userInitiated) {
+        showFeedback (tr ("Update check failed"), error, 8000);
+      }
+    });
   }
   m_config.set_jtdxtime (m_jtdxtime);
   ui->decodedTextBrowser->setConfiguration (&m_config);
@@ -925,12 +963,15 @@ MainWindow::MainWindow(bool multiple, QSettings * settings, QSharedMemory *shdme
 #endif
   connect(&p1, static_cast<void (QProcess::*) (int, QProcess::ExitStatus)> (&QProcess::finished),
           [this] (int exitCode, QProcess::ExitStatus status) {
-            if (subProcessFailed (&p1, exitCode, status))
-              {
-                m_valid = false;          // ensures exit if still
-                                          // constructing
-                QTimer::singleShot (0, this, SLOT (close ()));
-              }
+            p1ReadFromStdout ();
+            if (m_valid && status == QProcess::NormalExit && exitCode) {
+              wsprDecodeFailed (tr ("The WSPR decoder exited with code %1.\n%2")
+                                    .arg (exitCode).arg (QString::fromLocal8Bit (p1.readAllStandardError ())));
+            } else if (m_decoderBusy && m_mode.startsWith ("WSPR")) {
+              m_decoderBusy = false;
+              ui->DecodeButton->setChecked (false);
+              statusUpdate ();
+            }
           });
 
 #if QT_VERSION < QT_VERSION_CHECK (5, 6, 0)
@@ -975,10 +1016,20 @@ MainWindow::MainWindow(bool multiple, QSettings * settings, QSharedMemory *shdme
   connect (&m_saveWAVWatcher, &QFutureWatcher<QString>::finished, [this] {
       // extract the promise from the future
       auto const& result = m_saveWAVWatcher.future ().result ();
-      if (!result.isEmpty ())   // error
-        {
-          JTDXMessageBox::critical_message (this, "", tr("Error Writing WAV File"), result);
+      if (!result.isEmpty ()) {
+        if (m_wsprAwaitingWav) {
+          m_wsprAwaitingWav = false;
+          m_decoderBusy = false;
+          ui->DecodeButton->setChecked (false);
+          statusUpdate ();
         }
+        JTDXMessageBox::critical_message (this, "", tr ("Error Writing WAV File"), result);
+      } else if (m_wsprAwaitingWav) {
+        m_wsprAwaitingWav = false;
+        if (m_valid && m_mode.startsWith ("WSPR") && m_decoderBusy) {
+          p1.start ();
+        }
+      }
     });
 
   // Hook up working frequencies.
@@ -2079,40 +2130,42 @@ void MainWindow::dataSink(qint64 frames)
 
       if (m_mode.mid (0,4) == "WSPR") {
         QString c2name_string {m_fnameWE + ".c2"};
-        int len1=c2name_string.length();
-        char c2name[80];
-        strcpy(c2name,c2name_string.toLatin1 ().constData ());
+        QByteArray c2name = QFile::encodeName (c2name_string);
+        int const len1 = c2name.size ();
         int nsec=120;
         int nbfo=1500;
         double f0m1500=m_freqNominal/1000000.0 + nbfo - 1500;
-        int err = savec2_(c2name,&nsec,&f0m1500,len1);
-        if (err!=0) JTDXMessageBox::warning_message (this, "", tr ("Error saving c2 file"), c2name);
+        int err = savec2_(c2name.data(),&nsec,&f0m1500,len1);
+        if (err!=0) JTDXMessageBox::warning_message (this, "", tr ("Error saving c2 file"), c2name_string);
       }
     }
 
     if(m_mode.left(4)=="WSPR" && !m_decoderBusy) {
       m_decoderBusy = true;
-      QString t2,cmnd,depth_string;
-      double f0m1500=m_dialFreqRxWSPR/1000000.0;   // + 0.000001*(m_BFO - 1500);
-      t2 = QString::asprintf(" -f %.6f ",f0m1500);
-      if(m_ndepth==1) depth_string=" -qB "; //2 pass w subtract, no Block detection, no shift jittering
-      if(m_ndepth==2) depth_string=" -B ";  //2 pass w subtract, no Block detection
-      if(m_ndepth==3) depth_string=" -C 5000 -o 4";   //2 pass w subtract, Block detection and OSD.
-
-      if(m_diskData) {
-        cmnd='"' + m_appDir + '"' + "/wsprd_jtdx " + depth_string + " -a \"" +
-            QDir::toNativeSeparators(m_dataDir.absolutePath()) + "\" \"" + m_path + "\"";
+      QStringList arguments;
+      if (m_ndepth == 1) arguments << "-qB";
+      if (m_ndepth == 2) arguments << "-B";
+      if (m_ndepth == 3) arguments << "-C" << "5000" << "-o" << "4";
+      arguments << "-a" << QDir::toNativeSeparators (m_dataDir.absolutePath ());
+      if (m_diskData) {
+        arguments << QDir::toNativeSeparators (m_path);
       } else {
-        cmnd='"' + m_appDir + '"' + "/wsprd_jtdx " + depth_string + " -a \"" +
-            QDir::toNativeSeparators(m_dataDir.absolutePath()) + "\" " +
-            t2 + '"' + m_fnameWE + ".wav\"";
+        arguments << "-f" << QString::number (m_dialFreqRxWSPR / 1000000.0, 'f', 6)
+                  << QDir::toNativeSeparators (m_fnameWE + ".wav");
       }
-      QString t3=cmnd;
-      int i1=cmnd.indexOf("/wsprd_jtdx ");
-//      cmnd=t3.left(i1+7) + t3.mid(i1+7);
-      cmnd=t3.mid(0,i1+7) + t3.mid(i1+7);
-      if(ui) ui->DecodeButton->setChecked (true);
-      p1.start(QDir::toNativeSeparators(cmnd));
+      p1.setProgram (QDir::toNativeSeparators (
+          QDir {m_appDir}.absoluteFilePath (QStringLiteral ("wsprd_wkjtx"))));
+      p1.setArguments (arguments);
+      ui->DecodeButton->setChecked (true);
+      m_wsprAwaitingWav = !m_diskData && m_saveWAVWatcher.isRunning ();
+      if (!m_wsprAwaitingWav) {
+        if (m_diskData || m_saveWAVWatcher.future ().result ().isEmpty ()) {
+          p1.start ();
+        } else {
+          m_decoderBusy = false;
+          ui->DecodeButton->setChecked (false);
+        }
+      }
       statusUpdate ();
     }
     m_rxDone=true;
@@ -2393,21 +2446,6 @@ void MainWindow::monitor (bool state)
 
 void MainWindow::on_actionAbout_triggered() { CAboutDlg {this}.exec (); } //Display "About"
 
-// v1.4.0: Help - Check for updates...
-void MainWindow::on_actionCheck_for_updates_triggered()
-{
-  if (!m_updateChecker || m_updateChecker->busy ()) return;
-  // An explicit request clears a previous "skip this version" mute.
-  m_settings->remove ("UpdateSkipVersion");
-  m_updateChecker->check (true);
-}
-
-// v1.4.0: Help - Check for updates at startup (checkable).
-void MainWindow::on_actionAuto_update_check_toggled(bool checked)
-{
-  m_settings->setValue ("UpdateCheckOnStartup", checked);
-}
-
 // v1.2.0: File → Upload pending QSOs... → open the queue dialog.
 void MainWindow::on_actionUpload_pending_triggered()
 {
@@ -2604,6 +2642,11 @@ bool MainWindow::promptAutoCqActivation ()
 
 void MainWindow::on_enableTxButton_clicked (bool checked)
 {
+  if (checked && m_clockSyncRequested) {
+    ui->enableTxButton->setChecked (false);
+    statusBar ()->showMessage (tr ("Wait for clock synchronization before enabling transmit."), 5000);
+    return;
+  }
   if(m_enableTx && !checked && m_curMsgTx.startsWith(m_hisCall+" ")) m_lasthint=true;
   if(checked && m_lasthint) m_lasthint=false;
   m_enableTx = checked;
@@ -3093,8 +3136,27 @@ bool MainWindow::subProcessFailed (QProcess * process, int exit_code, QProcess::
   return false;  
 }
 
+void MainWindow::wsprDecodeFailed (QString const& reason)
+{
+  if (!m_valid) return;
+  m_wsprAwaitingWav = false;
+  m_decoderBusy = false;
+  m_nWSPRdecodes = 0;
+  m_loopall = false;
+  ui->DecodeButton->setChecked (false);
+  monitor (false);
+  statusUpdate ();
+  JTDXMessageBox::warning_message (this, "", tr ("WSPR decoder error"), reason,
+      tr ("Decoder: %1\nCheck the WKjTX installation, then start Monitor again.")
+        .arg (QDir::toNativeSeparators (p1.program ())));
+}
+
 void MainWindow::subProcessError (QProcess * process, QProcess::ProcessError)
 {
+  if (process == &p1) {
+    wsprDecodeFailed (process->errorString ());
+    return;
+  }
   if (m_valid)
     {
       QStringList arguments;
@@ -3114,36 +3176,47 @@ void MainWindow::subProcessError (QProcess * process, QProcess::ProcessError)
 
 void MainWindow::closeEvent(QCloseEvent * e)
 {
+  if (m_clockSyncRequested) {
+    e->ignore ();
+    statusBar ()->showMessage (tr ("Wait for clock synchronization to finish before closing WKjTX."), 5000);
+    return;
+  }
   m_valid = false;              // suppresses subprocess errors
-  // v1.2.0: if qrz.com / eQSL uploads are queued, offer to flush them
-  // before the app exits. "Later" leaves the queue on disk for the
-  // next run; "Discard" wipes it. Blocks up to 30 s while flushing.
-  if (m_uploadDispatch && m_uploadDispatch->pendingCount () > 0) {
-      int const n = m_uploadDispatch->pendingCount ();
-      auto const choice = QMessageBox::question (
-          this,
-          tr ("Pending QSO uploads"),
-          tr ("%n QSO are queued for qrz.com / eQSL upload.\n"
-              "Upload them before closing?", "", n),
-          QMessageBox::Yes | QMessageBox::No | QMessageBox::Cancel,
-          QMessageBox::Yes);
-      if (choice == QMessageBox::Yes) {
-          QEventLoop loop;
-          QTimer::singleShot (30000, &loop, &QEventLoop::quit);
-          connect (m_uploadDispatch, &wkjtx::UploadDispatcher::allFlushed,
-                   &loop, &QEventLoop::quit);
-          m_uploadDispatch->flushPending ();
-          loop.exec ();
-      } else if (choice == QMessageBox::Cancel) {
-          if (QMessageBox::question (this,
-                  tr ("Discard queued uploads"),
-                  tr ("Permanently discard the %n queued QSO upload(s)?", "", n),
-                  QMessageBox::Yes | QMessageBox::No,
-                  QMessageBox::No) == QMessageBox::Yes) {
-              m_uploadDispatch->clearPending ();
+  if (m_enableTx || m_transmitting || m_tune || m_btxok || g_iptt == 1) {
+      haltTx ("application closing");
+  }
+
+  if (m_uploadDispatch) {
+      int const count = m_uploadDispatch->pendingFlushCount ();
+      if (count > 0) {
+          QMessageBox prompt {this};
+          prompt.setWindowTitle (tr ("Pending QSO uploads"));
+          prompt.setText (tr ("%n upload(s) are queued for QRZ or eQSL.", "", count));
+          if (m_uploadDispatch->pendingCount () > count) {
+              prompt.setInformativeText (tr ("Club Log entries stay queued for manual retry or ADIF export."));
+          }
+          auto * upload = prompt.addButton (tr ("Upload now"), QMessageBox::AcceptRole);
+          auto * later = prompt.addButton (tr ("Leave for later"), QMessageBox::RejectRole);
+          auto * discard = prompt.addButton (tr ("Discard QRZ/eQSL…"), QMessageBox::DestructiveRole);
+          prompt.setDefaultButton (later);
+          prompt.setEscapeButton (later);
+          prompt.exec ();
+
+          if (prompt.clickedButton () == upload) {
+              QEventLoop loop;
+              bool completed = false;
+              connect (m_uploadDispatch, &wkjtx::UploadDispatcher::allFlushed,
+                       &loop, [&] { completed = true; loop.quit (); });
+              QTimer::singleShot (30000, &loop, &QEventLoop::quit);
+              m_uploadDispatch->flushPending ();
+              if (!completed) loop.exec ();
+          } else if (prompt.clickedButton () == discard
+                     && QMessageBox::question (this, tr ("Discard queued uploads"),
+                          tr ("Permanently discard the %n queued QRZ or eQSL upload(s)?", "", count),
+                          QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes) {
+              m_uploadDispatch->clearFlushPending ();
           }
       }
-      // QMessageBox::No → leave queue intact on disk for next run.
   }
   if(m_config.clear_DX_exit())
     {
@@ -3380,7 +3453,16 @@ void MainWindow::createProfileButtons ()
   m_timeSync = new wkjtx::TimeSyncManager (this);
   connect (m_timeSync, &wkjtx::TimeSyncManager::offsetUpdated,
            this, [this] (qint64 offsetMs, bool ok, QString const& err) {
-             m_timeSyncBadge->setOffsetMs (offsetMs, ok, err);
+             if (!m_clockSyncRequested) m_timeSyncBadge->setOffsetMs (offsetMs, ok, err);
+           });
+  connect (m_timeSync, &wkjtx::TimeSyncManager::systemClockSyncFinished,
+           this, [this] (bool ok, QString const& message) {
+             m_clockSyncRequested = false;
+             m_timeSyncBadge->setSyncPending (false);
+             m_timeSyncBadge->setOffsetMs (m_timeSync->lastOffsetMs (), m_timeSync->lastOk (),
+                                          m_timeSync->lastError ());
+             statusBar ()->showMessage (message, 12000);
+             if (ok) m_timeSync->queryAfterClockChange ();
            });
   connect (m_timeSyncBadge, &wkjtx::TimeSyncBadge::enableAutoSyncRequested,
            this, [this] {
@@ -3398,27 +3480,7 @@ void MainWindow::createProfileButtons ()
            });
 
   connect (m_timeSyncBadge, &wkjtx::TimeSyncBadge::syncRequested,
-           this, [this] {
-             // Require a fresh valid NTP offset before launching the
-             // elevated step. If the last query failed or we never got
-             // one, re-query and bail so the user sees the UAC prompt
-             // only when we actually have something to apply.
-             if (!m_timeSync->lastOk ()) {
-               m_timeSync->queryNow ();
-               return;
-             }
-             qint64 offsetMs = m_timeSync->lastOffsetMs ();
-             // Skip the UAC prompt if the clock is already within 10 ms
-             // of NTP — Set-Date for a trivial delta is pointless.
-             if (offsetMs >= -10 && offsetMs <= 10) {
-               return;
-             }
-             wkjtx::TimeSyncManager::elevatedSyncSystemClock (offsetMs);
-             // PowerShell returns before the step is visible to new
-             // GetSystemTime calls in some edge cases; requery after
-             // 1.5 s so the badge reflects the new (near-zero) offset.
-             QTimer::singleShot (1500, m_timeSync, &wkjtx::TimeSyncManager::queryNow);
-           });
+           this, &MainWindow::requestClockSync);
 
   // Kick off the first query at startup, then every 5 minutes.
   m_timeSync->startAutoRefresh (5 * 60 * 1000);
@@ -3444,6 +3506,50 @@ void MainWindow::createProfileButtons ()
   // "Show all profile buttons" in View menu
   QAction * showAll = ui->menuView->addAction (tr ("Show all profile buttons"));
   connect (showAll, &QAction::triggered, this, &MainWindow::showAllProfileButtons);
+}
+
+#ifdef Q_OS_WIN
+void MainWindow::promptStartupClockSync ()
+{
+  if (!isVisible () || QApplication::platformName () != QStringLiteral ("windows")) return;
+
+  auto * prompt = new QMessageBox (QMessageBox::Question, tr ("Synchronize system clock"),
+    tr ("Synchronize the Windows clock now? WKjTX requests administrator permission if needed, then checks NTP and corrects the clock."),
+    QMessageBox::Yes | QMessageBox::No, this);
+  prompt->setAttribute (Qt::WA_DeleteOnClose);
+  prompt->setModal (false);
+  prompt->setButtonText (QMessageBox::Yes, tr ("Synchronize now"));
+  prompt->setButtonText (QMessageBox::No, tr ("Later"));
+  prompt->setDefaultButton (QMessageBox::No);
+  connect (prompt, &QMessageBox::finished, this, [this] (int choice) {
+    if (choice == QMessageBox::Yes) requestClockSync ();
+  });
+  prompt->show ();
+}
+#endif
+
+bool MainWindow::clockSyncRadioBusy () const
+{
+  return m_enableTx || m_transmitting || m_tune || m_btxok || g_iptt == 1;
+}
+
+void MainWindow::requestClockSync ()
+{
+#ifdef Q_OS_WIN
+  if (m_clockSyncRequested) return;
+  if (clockSyncRadioBusy ()) {
+    statusBar ()->showMessage (tr ("Clock synchronization skipped while transmit is enabled."), 10000);
+    return;
+  }
+  m_clockSyncRequested = true;
+  m_timeSyncBadge->setSyncPending (true);
+  statusBar ()->showMessage (wkjtx::TimeSyncManager::hasAdministratorAccess ()
+      ? tr ("Administrator permission already granted. Synchronizing the clock…")
+      : tr ("Waiting for Windows administrator permission…"));
+  m_timeSync->startSystemClockSync (static_cast<quintptr> (winId ()));
+#else
+  statusBar ()->showMessage (tr ("Use your operating system to synchronize the clock."), 10000);
+#endif
 }
 
 void MainWindow::switchToProfile (int slot)
@@ -3666,7 +3772,8 @@ void MainWindow::read_wav_file (QString const& fname)
     auto n = file.read (reinterpret_cast<char *> (dec_data.d2), std::min (max_bytes, file.size ()));
     int frames_read = n / bytes_per_frame;
     // zero unfilled remaining sample space
-    std::memset (&dec_data.d2[0] + n, 0, max_bytes - n);
+    if (n < 0) n = 0;
+    std::memset (reinterpret_cast<char *> (dec_data.d2) + n, 0, max_bytes - n);
     if (11025 == file.format ().sampleRate ()) {
       short sample_size = file.format ().sampleSize ();
       wav12_ (dec_data.d2, dec_data.d2, &frames_read, &sample_size);
@@ -3858,6 +3965,13 @@ void MainWindow::on_actionEnable_hound_mode_toggled(bool checked)
     JTDXMessageBox::warning_message (this, "", tr ("Hound TX frequency control warning"), message);
     ui->actionEnable_hound_mode->setChecked(false);
     return;
+  }
+  if (checked != m_houndMode) {
+    if (m_enableTx || m_transmitting || m_tune || m_btxok || g_iptt == 1
+        || m_autoCQActive || m_autoCQPending) {
+      haltTx ("DXpedition mode changed ");
+    }
+    restoreHoundCallingFrequency ();
   }
   m_houndTXfreqJumps=checked && !m_commonFT8b && m_config.split_mode() && m_config.rig_name() != "None";
   ui->actionUse_TX_frequency_jumps->setChecked(m_houndTXfreqJumps);
@@ -4056,7 +4170,14 @@ void MainWindow::freezeDecode(int n)                          //freezeDecode()
 void MainWindow::decode()                                       //decode()
 {
   if(!m_dataAvailable or m_TRperiod==0.0) { m_manualDecode=false; return; }
-  decodeBusy(true); // shall be second line
+  QFile decoderLock {m_config.temp_dir ().absoluteFilePath (".lock")};
+  if (proc_jtdxjt9.state () != QProcess::Running || !decoderLock.exists ()) {
+    m_manualDecode = false;
+    ui->DecodeButton->setChecked (false);
+    statusBar ()->showMessage (tr ("Decoder is not ready. Restart WKjTX if this persists."), 5000);
+    return;
+  }
+  decodeBusy(true);
   if(m_autoErase) ui->decodedTextBrowser->clear();
   if(m_hint && !m_hisCall.isEmpty() && (m_enableTx || m_lasthint)) {
     if(m_curMsgTx.startsWith(m_hisCall+" ")) dec_data.params.nstophint = 0; // DxCall matched to last transmitted message
@@ -4198,7 +4319,13 @@ void MainWindow::decode()                                       //decode()
     size -= noffset;
   }
   memcpy(to, from, qMin(mem_jtdxjt9->size(), size));
-  QFile {m_config.temp_dir ().absoluteFilePath (".lock")}.remove (); // Allow jtdxjt9 to start
+  if (!decoderLock.remove ()) {
+    m_manualDecode = false;
+    ui->DecodeButton->setChecked (false);
+    decodeBusy (false);
+    statusBar ()->showMessage (tr ("Could not start decoding: %1").arg (decoderLock.errorString ()), 5000);
+    return;
+  }
   if(m_config.write_decoded_debug()) {
     QString swl{""}, cycles{""};
     if(m_mode=="FT8") {
@@ -4236,22 +4363,31 @@ void MainWindow::process_Auto()
       else if(m_status == QsoHistory::NONE) StrDirection = " auto sequence is not started;";
       writeToALLTXT("hisCall:" + hisCall + " time:" + QString::number(time) + " autoseq: " + StrDirection + " status: " + StrStatus[m_status] + " count: " + QString::number(count)+ " prio: " + QString::number(prio));
     }
-    if (m_houndMode ) { //WSJT-X Fox will drop QSO if R+Report from Hound is not decoded after three attempts 
+    if (m_houndMode) {
+      // In Hound mode autoseq reports the number of the upcoming attempt.
+      if ((m_status == QsoHistory::RCQ || m_status == QsoHistory::SCALL)
+          && m_config.answerCQCount() && count > m_config.nAnswerCQCounter()) {
+        autoStopTx ("DXpedition call count reached");
+        m_qsoHistory.reset_count (hisCall, QsoHistory::RCQ);
+        m_status = QsoHistory::RCQ;
+        return;
+      }
+
+      // A Fox drops the QSO after three unanswered R+report transmissions.
       if (m_status == QsoHistory::SRREPORT || m_status == QsoHistory::RREPORT) {
-        if(count > 3) {
-          haltTx("DXpQSO failed after three TX of R+REPORT message ");
-          count = m_qsoHistory.reset_count(hisCall,QsoHistory::RCQ);
-          ui->TxFreqSpinBox->setValue (m_lastCallingFreq);
+        if (count > 3) {
+          haltTx ("DXpQSO failed after three TX of R+REPORT message ");
+          m_qsoHistory.reset_count (hisCall, QsoHistory::RCQ);
+          restoreHoundCallingFrequency ();
           m_status = QsoHistory::RCQ;
-         } else if (m_houndTXfreqJumps && rx > 199 && rx < 1000) {
-          if (count == 1) {
-             ui->TxFreqSpinBox->setValue (rx);
-           } else if (rx < 600) {
-             ui->TxFreqSpinBox->setValue (rx+300);
-           } else {
-             ui->TxFreqSpinBox->setValue (rx-300);
-           }
-         }
+        } else if (m_enableTx && m_houndTXfreqJumps && rx >= 200 && rx < 1000) {
+          auto const current = ui->TxFreqSpinBox->value ();
+          if (!m_houndCallingFreq || current != m_houndReplyFreq) {
+            m_houndCallingFreq = current;
+          }
+          m_houndReplyFreq = count == 1 ? rx : rx + (rx < 600 ? 300 : -300);
+          ui->TxFreqSpinBox->setValue (m_houndReplyFreq);
+        }
       }
     } else if ((m_status == QsoHistory::SRR73 || m_status >= QsoHistory::S73) && !m_singleshot && !m_config.autolog() && m_lastloggedcall == m_hisCall && !m_lockTxFreq &&
         (tx == 1 || abs(rx - ui->TxFreqSpinBox->value ()) > m_nguardfreq)) { 
@@ -4416,6 +4552,7 @@ void MainWindow::process_Auto()
             logQSOTimer.start (0);
           }
           if(m_enableTx || m_transmitting || m_btxok || g_iptt==1) haltTx("end of DXpedition QSO ");
+          restoreHoundCallingFrequency ();
         }
         break;
       }
@@ -4529,9 +4666,8 @@ void MainWindow::readFromStdout()                             //readFromStdout
       else ui->decodedTextLabel->setText("UTC     dB   DT "+tr("Freq  ")+" "+tr("Lag=")+slag);
       dec_data.params.nagain=0; dec_data.params.nagainfil=0; dec_data.params.ndiskdat=0;
       m_manualDecode=false; ui->DecodeButton->setChecked (false);
-      QFile {m_config.temp_dir ().absoluteFilePath (".lock")}.open(QIODevice::ReadWrite);
       decodeBusy(false); // shall be last line
-      return;
+      continue;
     } else {
       if(t.indexOf(m_baseCall.toLatin1()) >= 0 || m_config.write_decoded() || m_config.write_decoded_debug()) {
         QFile f {m_dataDir.absoluteFilePath (m_jtdxtime->currentDateTimeUtc2().toString("yyyyMM_")+"ALL.TXT")};
@@ -5015,7 +5151,7 @@ void MainWindow::guiUpdate()
       m_processAuto_done = true;
       process_Auto();
     }
-    if(g_iptt==0 and ((m_bTxTime and fTR<99.0) or m_tune )) {   //### Allow late starts
+    if(!m_clockSyncRequested and g_iptt==0 and ((m_bTxTime and fTR<99.0) or m_tune )) {   //### Allow late starts
       icw[0]=m_ncw;
       g_iptt = 1;
       setRig ();
@@ -5171,7 +5307,8 @@ void MainWindow::guiUpdate()
           if (ui->rbFreeText->isChecked() && m_autoseq && m_FTsetAutoSeqOff) { m_wasAutoSeq=true; on_AutoSeqButton_clicked(false); }
         }
           ui->decodedTextBrowser2->displayTransmittedText(m_currentMessage,m_baseCall,Radio::base_callsign (m_hisCall),(m_skipTx1 && !m_houndMode ? "S" : ""),m_modeTx,
-                     ui->TxFreqSpinBox->value(),m_config.color_TxMsg(),m_qsoHistory);
+                     ui->TxFreqSpinBox->value(),m_config.color_TxMsg(),m_qsoHistory,
+                     m_houndMode ? QsoHistory::TxAttempt::HoundRestart : QsoHistory::TxAttempt::Normal);
         }
     }
 
@@ -5260,7 +5397,6 @@ void MainWindow::guiUpdate()
     }
 // DX Call window must be empty if CQ msg being transmitted under AutoSeq
     if (m_autoseq && (m_QSOProgress == CALLING || m_ntx == 6) && !m_hisCall.isEmpty()) clearDXfields(" field cleared, CQ message triggered by AutoSeq");
-    if (m_houndMode && (m_QSOProgress == REPLYING || m_ntx == 1)) m_lastCallingFreq = ui->TxFreqSpinBox->value ();
     if(m_curMsgTx!=m_msgSent0) m_msgSent0=m_curMsgTx;
     if(!m_tune && !haltedEmpty) {
       QFile f {m_dataDir.absoluteFilePath (m_jtdxtime->currentDateTimeUtc2().toString("yyyyMM_")+"ALL.TXT")};
@@ -5320,7 +5456,8 @@ void MainWindow::guiUpdate()
         if (ui->rbFreeText->isChecked() && m_autoseq && m_FTsetAutoSeqOff) { m_wasAutoSeq=true; on_AutoSeqButton_clicked(false); }
       }
       if(!haltedEmpty) ui->decodedTextBrowser2->displayTransmittedText(m_curMsgTx,m_baseCall,Radio::base_callsign (m_hisCall),(m_skipTx1 && !m_houndMode ? "S" : ""),m_modeTx,
-            ui->TxFreqSpinBox->value(),m_config.color_TxMsg(),m_qsoHistory);
+            ui->TxFreqSpinBox->value(),m_config.color_TxMsg(),m_qsoHistory,
+            m_houndMode ? QsoHistory::TxAttempt::HoundStart : QsoHistory::TxAttempt::Normal);
     }
     switch (m_ntx)
       {
@@ -6718,6 +6855,10 @@ void MainWindow::on_propLineEdit_textChanged(const QString &text) {
 
 void MainWindow::on_dxCallEntry_textChanged(const QString &t) //dxCall changed
 {
+  if (m_houndCallingFreq
+      && Radio::base_callsign (t.toUpper ().trimmed ()) != Radio::base_callsign (m_hisCall)) {
+    restoreHoundCallingFrequency ();
+  }
   int n=t.length();
   if (n < 3 ) {
       if (t != t.toUpper().trimmed()) ui->dxCallEntry->setText(t.toUpper().trimmed());
@@ -7223,6 +7364,11 @@ void MainWindow::on_actionWSPR_2_triggered()
 
 void MainWindow::switch_mode (Mode mode)
 {
+  if (m_wsprAwaitingWav && !m_mode.startsWith ("WSPR")) {
+    m_wsprAwaitingWav = false;
+    m_decoderBusy = false;
+    ui->DecodeButton->setChecked (false);
+  }
 // m_lastMode value is deliberately not assigned in constructor to let qsohistory init at SW startup 
   if(m_lastMode!=m_mode) {
      if (m_lastMode == "FT4") Q_EMIT m_config.transceiver_ft4_mode (false);
@@ -7832,6 +7978,11 @@ void MainWindow::on_rptSpinBox_valueChanged(int n)
 
 void MainWindow::on_tuneButton_clicked (bool checked)
 {
+  if (checked && m_clockSyncRequested) {
+    ui->tuneButton->setChecked (false);
+    statusBar ()->showMessage (tr ("Wait for clock synchronization before tuning."), 5000);
+    return;
+  }
   static bool lastChecked = false;
   if (lastChecked == checked) return;
   lastChecked = checked;
@@ -8368,6 +8519,15 @@ void MainWindow::enableHoundAccess(bool b)
   if(b) { ui->actionEnable_hound_mode->setEnabled(true); ui->HoundButton->setEnabled(true); }
   else { ui->actionEnable_hound_mode->setChecked(false); ui->actionEnable_hound_mode->setEnabled(false); ui->HoundButton->setEnabled(false);
          ui->actionUse_TX_frequency_jumps->setChecked(false);
+  }
+}
+
+void MainWindow::restoreHoundCallingFrequency ()
+{
+  auto const callingFrequency = m_houndCallingFreq;
+  m_houndCallingFreq = 0;
+  if (callingFrequency && ui->TxFreqSpinBox->value () == m_houndReplyFreq) {
+    ui->TxFreqSpinBox->setValue (callingFrequency);
   }
 }
 

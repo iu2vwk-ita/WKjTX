@@ -41,6 +41,8 @@ set (WKJTX_SOURCES
   ClubLogUploader.hpp
   UpdateChecker.cpp
   UpdateChecker.hpp
+  HamlibUpdater.cpp
+  HamlibUpdater.hpp
   AdifUtils.hpp
   QrzDownloader.cpp
   QrzDownloader.hpp

@@ -78,7 +78,6 @@ class EQSL;
 namespace wkjtx {
   class QrzUploader;
   class ClubLogUploader;
-  class UpdateChecker;
   class QrzDownloader;
   class UploadQueue;
   class UploadDispatcher;
@@ -106,6 +105,9 @@ public:
                       unsigned downSampleFactor, QNetworkAccessManager * network_manager,
                       QProcessEnvironment const&, QWidget *parent = 0);
   ~MainWindow();
+#ifdef Q_OS_WIN
+  void promptStartupClockSync ();
+#endif
 
 public slots:
   void showSoundInError(const QString& errorMsg);
@@ -166,8 +168,6 @@ private slots:
   void on_filterButton_clicked (bool);
   void on_AGCcButton_clicked (bool);
   void on_actionAbout_triggered();
-  void on_actionCheck_for_updates_triggered();
-  void on_actionAuto_update_check_toggled(bool);
   void on_enableTxButton_clicked (bool);
   void on_stopTxButton_clicked();
   void on_stopButton_clicked();
@@ -459,6 +459,8 @@ private:
   void createAutoCallBadge (); // WKjTX: flashing badge in the status bar
   void feedAutoCall (class DecodedText * decodedtext); // WKjTX: route decode to autocall
   void createProfileButtons (); // WKjTX: 3-slot radio profile buttons in menubar corner
+  void requestClockSync ();
+  bool clockSyncRadioBusy () const;
 
   JTDXDateTime * m_jtdxtime;
   QProcessEnvironment const& m_env;
@@ -482,6 +484,7 @@ private:
   // WKjTX NTP offset monitor + elevated clock resync button
   wkjtx::TimeSyncManager   * m_timeSync      {nullptr};
   wkjtx::TimeSyncBadge     * m_timeSyncBadge {nullptr};
+  bool                       m_clockSyncRequested {false};
   QLabel                   * m_ntpStatusLabel {nullptr};
   wkjtx::NewDxccDetector   * m_detDxcc       {nullptr};
   wkjtx::ZoneDetector      * m_detZone       {nullptr};
@@ -566,7 +569,8 @@ private:
   qint32  m_oldFreeMsgIndex;
   qint32  m_ft8threads;
   qint32  m_acceptUDP;
-  qint32  m_lastCallingFreq;
+  int m_houndCallingFreq {0};
+  int m_houndReplyFreq {0};
   qint32  m_saveWav;
   qint32  m_callMode;
   qint32  m_ft8Sensitivity;
@@ -732,6 +736,8 @@ private:
 
   NonInheritingProcess proc_jtdxjt9;
   NonInheritingProcess p1;
+  bool m_wsprAwaitingWav {false};
+  void wsprDecodeFailed (QString const& reason);
   NonInheritingProcess p3;
 
   WSPRNet *wsprNet;
@@ -739,7 +745,6 @@ private:
   // v1.2.0: qrz.com + unified upload queue with auto/manual modes.
   wkjtx::QrzUploader      * m_qrz            {nullptr};
   wkjtx::ClubLogUploader  * m_clubLog        {nullptr};
-  wkjtx::UpdateChecker    * m_updateChecker  {nullptr};
   wkjtx::QrzDownloader    * m_qrzDownloader  {nullptr};
   wkjtx::UploadQueue      * m_uploadQueue    {nullptr};
   wkjtx::UploadDispatcher * m_uploadDispatch {nullptr};
@@ -898,6 +903,7 @@ private:
   bool isAutoSeq73(QString const& text);
   void enableHoundAccess(bool b);
   void setHoundAppearance(bool hound);
+  void restoreHoundCallingFrequency();
   void setLastLogdLabel();
   void writeToALLTXT(QString const& text);
   void setTxMsgBtnColor();

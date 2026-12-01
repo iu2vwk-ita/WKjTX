@@ -27,7 +27,7 @@ public:
                            QStringList wantedCallList = QStringList(), QStringList wantedPrefixList = QStringList(), QStringList wantedGridList = QStringList(),
                            QStringList wantedCountryList = QStringList(), bool windowPopup = false, QWidget* window = NULL);
     void displayTransmittedText(QString text, QString myCall, QString hisCall, QString skip_tx1, QString modeTx, qint32 txFreq,
-                                QColor color_TxMsg, QsoHistory& qsoHistory);
+                                QColor color_TxMsg, QsoHistory& qsoHistory, QsoHistory::TxAttempt attempt);
     void displayQSY(QString text);
 signals:
     void selectCallsign(bool alt, bool ctrl);

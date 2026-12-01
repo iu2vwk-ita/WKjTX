@@ -7,7 +7,7 @@
 #
 # Modes:
 #   full    (default)  dep check + hamlib + wkjtx + tests
-#   quick              skip dep check and hamlib (faster iteration)
+#   quick              use existing Hamlib (WKJTX_HAMLIB_PREFIX may override it)
 #   clean              wipe build-* dirs and do a fresh full build
 #   tests              only run unit tests (assumes prior successful build)
 # ======================================================================
@@ -32,6 +32,7 @@ ROOT="$(pwd)"
 HAMLIB_NOSPACE_ROOT="/c/wkjtx-build"
 HAMLIB_SRC="$ROOT/third-party/jtdxhamlib"
 HAMLIB_PREFIX="$HAMLIB_NOSPACE_ROOT/hamlib"
+HAMLIB_BUILD="$HAMLIB_SRC/build-wkjtx"
 WKJTX_SRC="$ROOT/jtdx-source"
 WKJTX_BUILD="$WKJTX_SRC/build-wkjtx"
 WKJTX_INSTALL="$ROOT/build-artifacts/wkjtx"
@@ -42,7 +43,7 @@ fail () { printf "\n[build][ERROR] %s\n" "$*" >&2; exit 1; }
 # ---------------------------------------------------------------- clean
 if [ "$MODE" = "clean" ]; then
   log "Wiping build directories..."
-  rm -rf "$WKJTX_BUILD" "$HAMLIB_SRC/build" "$HAMLIB_PREFIX" "$WKJTX_INSTALL"
+  rm -rf "$WKJTX_BUILD" "$HAMLIB_BUILD" "$HAMLIB_PREFIX" "$WKJTX_INSTALL"
   # Also remove the old in-tree hamlib dir from pre-fix runs, if any.
   rm -rf "$ROOT/build-artifacts/hamlib"
   log "Clean done — falling through to full build."
@@ -57,7 +58,7 @@ if [ "$MODE" = "tests" ]; then
   log "Running ctest..."
   cd "$WKJTX_BUILD"
   if [ -d wkjtx/tests ]; then
-    ctest --output-on-failure --test-dir wkjtx/tests
+    ctest --no-tests=error --output-on-failure --test-dir wkjtx/tests
   else
     log "No tests built. Rebuild with -DWKJTX_BUILD_TESTS=ON first."
     exit 1
@@ -89,6 +90,7 @@ if [ "$MODE" = "full" ]; then
     mingw-w64-x86_64-boost
     mingw-w64-x86_64-libusb
     mingw-w64-x86_64-nsis
+    mingw-w64-x86_64-openssl
     git
     patch
     unzip
@@ -148,41 +150,30 @@ fi
 
 # ------------------------------------------------------------- hamlib
 if [ "$MODE" = "full" ]; then
-  if [ ! -f "$HAMLIB_PREFIX/lib/libhamlib.a" ]; then
-    log "Building JTDX-Hamlib (static) → $HAMLIB_PREFIX"
-
-    # Ensure the no-space install root exists.
-    mkdir -p "$HAMLIB_NOSPACE_ROOT"
-
-    # If a previous run left a build dir with the old bad --prefix cached
-    # in its Makefile, wipe it before reconfiguring. Fresh configure each
-    # time the install prefix is (re)established.
-    if [ -f "$HAMLIB_SRC/build/Makefile" ]; then
-      if ! grep -q "prefix = $HAMLIB_PREFIX" "$HAMLIB_SRC/build/Makefile" 2>/dev/null; then
-        log "Build dir has stale prefix — wiping $HAMLIB_SRC/build..."
-        rm -rf "$HAMLIB_SRC/build"
-      fi
-    fi
-
-    cd "$HAMLIB_SRC"
-    if [ ! -f configure ]; then
-      ./bootstrap
-    fi
-    mkdir -p build && cd build
-    if [ ! -f Makefile ]; then
-      ../configure \
-        --prefix="$HAMLIB_PREFIX" \
-        --disable-shared --enable-static \
-        --without-cxx-binding --disable-winradio
-    fi
-    make -j"$(nproc)"
-    make install
-  else
-    log "Hamlib already built at $HAMLIB_PREFIX — skipping."
+  log "Building JTDX-Hamlib (static) → $HAMLIB_PREFIX"
+  mkdir -p "$HAMLIB_PREFIX" "$HAMLIB_BUILD"
+  cd "$HAMLIB_SRC"
+  if [ ! -f configure ]; then
+    bash ./bootstrap
   fi
+  cd "$HAMLIB_BUILD"
+  if [ ! -f Makefile ]; then
+    ../configure \
+      --prefix="$HAMLIB_PREFIX" \
+      --disable-shared --enable-static \
+      --without-cxx-binding --disable-winradio --without-readline
+  fi
+  # The archive can exist even when the vendored radio drivers changed.
+  make -j"$(nproc)"
+  make install
 fi
 
 # ------------------------------------------------------------- wkjtx
+if [ "$MODE" = "quick" ]; then
+  HAMLIB_PREFIX="${WKJTX_HAMLIB_PREFIX:-$HAMLIB_PREFIX}"
+fi
+[ -f "$HAMLIB_PREFIX/lib/libhamlib.a" ] || fail "Hamlib is missing at $HAMLIB_PREFIX. Run a full build."
+export PATH="$HAMLIB_PREFIX/bin:$PATH"
 log "Configuring WKjTX..."
 mkdir -p "$WKJTX_BUILD"
 cd "$WKJTX_BUILD"
@@ -207,7 +198,8 @@ fi
 # WSJT_GENERATE_DOCS=OFF skips the asciidoctor-based manual generation;
 # the manual is a Ruby/asciidoctor dep that's not worth pulling in for
 # an internal build. Shipping docs are maintained separately in USER-GUIDE.md.
-cmake -G Ninja \
+cmake -G Ninja -U "*Hamlib*" -U "RIGCTL*_EXE" \
+  -DWKJTX_RELEASE_TAG="${WKJTX_RELEASE_TAG:-}" \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_PREFIX_PATH="$HAMLIB_PREFIX" \
   -DCMAKE_INSTALL_PREFIX="$WKJTX_INSTALL" \
@@ -220,45 +212,39 @@ cmake -G Ninja \
 log "Building WKjTX (this takes 5-30 minutes on first run)..."
 LOG_FILE="$WKJTX_BUILD/build.log"
 log "Full log captured to: $LOG_FILE"
-# Pipe through tee so the user sees output AND it's captured to disk.
-# PIPESTATUS preserves ninja's exit code since tee always succeeds.
-ninja 2>&1 | tee "$LOG_FILE"
-NINJA_RC=${PIPESTATUS[0]}
-if [ $NINJA_RC -ne 0 ]; then
-  log ""
-  log "=== Build failed. Last 10 FAILED lines from $LOG_FILE: ==="
+# pipefail propagates a build error through tee while retaining the log.
+if ! cmake --build . 2>&1 | tee "$LOG_FILE"; then
   grep -B1 -A20 '^FAILED:' "$LOG_FILE" | tail -50 || true
-  log "=== End of failure excerpt ==="
-  log "Full log is at: $LOG_FILE"
-  exit $NINJA_RC
+  fail "Compilation failed. Full log: $LOG_FILE"
 fi
 
-# Deploy the Qt and toolchain runtime next to the binaries, so wkjtx.exe
-# and the jt9 decoder start from the build directory without MSYS2 on
-# PATH. windeployqt brings Qt DLLs and plugins; it does NOT bring the
-# GCC/Fortran runtime, nor the FFTW threading library that only the
-# decoder links, so the ldd sweep below fills those in. Runs over every
-# .exe, not just wkjtx.exe: a missing DLL in the decoder shows up as
-# "Subprocess error / Process crashed" at the first decode cycle.
+# Qt's deployer copies Qt itself. Walk PE imports of the executables and
+# all deployed DLLs to collect transitive toolchain and plugin dependencies.
 log "Deploying Qt + toolchain runtime into $WKJTX_BUILD ..."
-if [ -x /mingw64/bin/windeployqt-qt5.exe ]; then
-  /mingw64/bin/windeployqt-qt5.exe --release --compiler-runtime     --no-translations "$WKJTX_BUILD/wkjtx.exe" >/dev/null || true
-fi
-( cd "$WKJTX_BUILD"
-  # Repeat until no new DLL appears: dependencies are transitive.
-  for _pass in 1 2 3 4; do
-    for f in *.exe *.dll; do
-      [ -e "$f" ] || continue
-      # grep exits 1 when a DLL has no /mingw64 dependency at all, which
-      # under `set -e` would abort the whole build — hence the `|| true`.
-      ldd "$f" 2>/dev/null | grep -iF "=> /mingw64/bin" | awk '{print $3}' |
-      while read -r dep; do
-        base=$(basename "$dep")
-        [ -f "./$base" ] || cp "$dep" ./
-      done || true
-    done
+qt_bin="${MINGW_PREFIX:-/mingw64}/bin"
+"$qt_bin/windeployqt-qt5.exe" --release --compiler-runtime --no-translations "$WKJTX_BUILD/wkjtx.exe"
+
+# Qt loads OpenSSL dynamically, so the DLLs do not appear in PE imports.
+for dll in libssl-3-x64.dll libcrypto-3-x64.dll; do
+  [ -f "$qt_bin/$dll" ] || fail "Missing $dll. Install the MinGW64 OpenSSL package."
+  cp "$qt_bin/$dll" "$WKJTX_BUILD/"
+done
+
+(
+  cd "$WKJTX_BUILD"
+  mapfile -d '' binaries < <(find . -maxdepth 2 -type f '(' -iname '*.exe' -o -iname '*.dll' ')' -print0)
+  declare -A scanned
+  for ((i = 0; i < ${#binaries[@]}; ++i)); do
+    binary="${binaries[i]}"
+    [ "${scanned[$binary]:-}" ] && continue
+    scanned[$binary]=1
+    while read -r dep; do
+      if [ -f "$qt_bin/$dep" ] && [ ! -f "./$dep" ]; then
+        cp "$qt_bin/$dep" ./
+        binaries+=("./$dep")
+      fi
+    done < <(objdump -p "$binary" | awk '/DLL Name:/ {print $3}')
   done
-  log "Runtime deployed: $(ls -1 *.dll 2>/dev/null | wc -l) DLLs alongside wkjtx.exe"
 )
 
 # Stage runtime data files into the directory the binary expects at
@@ -278,9 +264,9 @@ done
 # ------------------------------------------------------------- tests
 log "Running unit tests..."
 if [ -d wkjtx/tests ]; then
-  ctest --output-on-failure --test-dir wkjtx/tests || log "Some tests failed — see output."
+  ctest --no-tests=error --output-on-failure --test-dir wkjtx/tests
 else
-  log "Test dir wkjtx/tests not found. If WKJTX_BUILD_TESTS=ON was honored this is unexpected."
+  fail "Test directory missing despite WKJTX_BUILD_TESTS=ON."
 fi
 
 # ------------------------------------------------------------- success

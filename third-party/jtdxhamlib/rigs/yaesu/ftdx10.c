@@ -311,14 +311,13 @@ const struct rig_caps ftdx10_caps =
     .hamlib_check_rig_caps = HAMLIB_CHECK_RIG_CAPS
 };
 
-/*
- * Yaesu FTX-1 (Field/Optima) SDR portable transceiver.
- * CAT command set is the newcat family, identical to the FTDX-10, so this
- * caps struct is a clone of ftdx10_caps sharing the same newcat handlers,
- * priv data, ext tokens/levels and frequency/mode tables. Only the model
- * number and display name differ. In newcat.c the FTX1 model is folded into
- * the is_ftdx10 detection so it takes exactly the FTDX-10 code paths.
- */
+/* Yaesu FTX-1 (Field/Optima). TX ranges describe the Optima envelope;
+ * the Field head is limited by the radio to 6 W on battery or 10 W on DC.
+ * Do not use FTDX10 power control or report its meter as watts. */
+#define FTX1_LEVELS (FTDX10_LEVELS & ~(RIG_LEVEL_RFPOWER | RIG_LEVEL_RFPOWER_METER_WATTS))
+#define FTX1_OTHER_TX_MODES ((FTDX10_OTHER_TX_MODES & ~FTDX10_AM_TX_MODES) \
+                             | RIG_MODE_CWR | RIG_MODE_RTTYR)
+#define FTX1_VFOS (RIG_VFO_MAIN | RIG_VFO_SUB | RIG_VFO_MEM)
 const struct rig_caps ftx1_caps =
 {
     RIG_MODEL(RIG_MODEL_FTX1),
@@ -326,25 +325,25 @@ const struct rig_caps ftx1_caps =
     .mfg_name =           "Yaesu",
     .version =            NEWCAT_VER ".2",
     .copyright =          "LGPL",
-    .status =             RIG_STATUS_STABLE,
+    .status =             RIG_STATUS_BETA,
     .rig_type =           RIG_TYPE_TRANSCEIVER,
     .ptt_type =           RIG_PTT_RIG,
     .dcd_type =           RIG_DCD_NONE,
     .port_type =          RIG_PORT_SERIAL,
     .serial_rate_min =    4800,
-    .serial_rate_max =    38400,
+    .serial_rate_max =    115200,
     .serial_data_bits =   8,
-    .serial_stop_bits =   2,
+    .serial_stop_bits =   1,
     .serial_parity =      RIG_PARITY_NONE,
-    .serial_handshake =   RIG_HANDSHAKE_HARDWARE,
+    .serial_handshake =   RIG_HANDSHAKE_NONE,
     .write_delay =        FTDX10_WRITE_DELAY,
     .post_write_delay =   FTDX10_POST_WRITE_DELAY,
     .timeout =            2000,
     .retry =              3,
     .has_get_func =       FTDX10_FUNCS,
     .has_set_func =       FTDX10_FUNCS,
-    .has_get_level =      FTDX10_LEVELS,
-    .has_set_level =      RIG_LEVEL_SET(FTDX10_LEVELS),
+    .has_get_level =      FTX1_LEVELS & ~RIG_LEVEL_BAND_SELECT,
+    .has_set_level =      RIG_LEVEL_SET(FTX1_LEVELS),
     .has_get_parm =       RIG_PARM_NONE,
     .has_set_parm =       RIG_PARM_NONE,
     .level_gran = {
@@ -373,32 +372,42 @@ const struct rig_caps ftx1_caps =
     },
 
     .rx_range_list1 =     {
-        {kHz(30), MHz(60), FTDX10_ALL_RX_MODES, -1, -1, FTDX10_VFO_ALL, FTDX10_TX_ANTS, "USA"},
+        {kHz(30), MHz(174), FTDX10_ALL_RX_MODES, -1, -1, FTX1_VFOS, FTDX10_TX_ANTS, "ITU1"},
+        {MHz(400), MHz(470), FTDX10_ALL_RX_MODES, -1, -1, FTX1_VFOS, FTDX10_TX_ANTS, "ITU1"},
         RIG_FRNG_END,
     },
 
     .tx_range_list1 =     {
-        FRQ_RNG_HF(1, FTDX10_OTHER_TX_MODES, W(5), W(200), FTDX10_VFO_ALL, FTDX10_TX_ANTS),
-        FRQ_RNG_HF(1, FTDX10_AM_TX_MODES, W(2), W(75), FTDX10_VFO_ALL, FTDX10_TX_ANTS),   /* AM class */
-        FRQ_RNG_6m(1, FTDX10_OTHER_TX_MODES, W(5), W(200), FTDX10_VFO_ALL, FTDX10_TX_ANTS),
-        FRQ_RNG_6m(1, FTDX10_AM_TX_MODES, W(2), W(75), FTDX10_VFO_ALL, FTDX10_TX_ANTS),   /* AM class */
+        FRQ_RNG_HF(1, FTX1_OTHER_TX_MODES, W(5), W(100), FTX1_VFOS, FTDX10_TX_ANTS),
+        FRQ_RNG_HF(1, FTDX10_AM_TX_MODES, W(5), W(25), FTX1_VFOS, FTDX10_TX_ANTS),   /* AM class */
+        FRQ_RNG_6m(1, FTX1_OTHER_TX_MODES, W(5), W(100), FTX1_VFOS, FTDX10_TX_ANTS),
+        FRQ_RNG_6m(1, FTDX10_AM_TX_MODES, W(5), W(25), FTX1_VFOS, FTDX10_TX_ANTS),   /* AM class */
 
+        FRQ_RNG_4m_REGION1(FTX1_OTHER_TX_MODES, W(5), W(50), FTX1_VFOS, FTDX10_TX_ANTS),
+        FRQ_RNG_4m_REGION1(FTDX10_AM_TX_MODES, W(5), W(13), FTX1_VFOS, FTDX10_TX_ANTS),   /* AM class */
+        {MHz(144), MHz(146), FTX1_OTHER_TX_MODES, W(5), W(50), FTX1_VFOS, FTDX10_TX_ANTS},
+        {MHz(144), MHz(146), FTDX10_AM_TX_MODES, W(5), W(13), FTX1_VFOS, FTDX10_TX_ANTS},
+        {MHz(430), MHz(440), FTX1_OTHER_TX_MODES, W(5), W(50), FTX1_VFOS, FTDX10_TX_ANTS},
+        {MHz(430), MHz(440), FTDX10_AM_TX_MODES, W(5), W(13), FTX1_VFOS, FTDX10_TX_ANTS},
         RIG_FRNG_END,
     },
 
     .rx_range_list2 =     {
-        {kHz(30), MHz(60), FTDX10_ALL_RX_MODES, -1, -1, FTDX10_VFO_ALL, FTDX10_TX_ANTS, "EUR"},
+        {kHz(30), MHz(174), FTDX10_ALL_RX_MODES, -1, -1, FTX1_VFOS, FTDX10_TX_ANTS, "ITU2"},
+        {MHz(400), MHz(470), FTDX10_ALL_RX_MODES, -1, -1, FTX1_VFOS, FTDX10_TX_ANTS, "ITU2"},
         RIG_FRNG_END,
     },
 
     .tx_range_list2 =     {
-        FRQ_RNG_HF(2, FTDX10_OTHER_TX_MODES, W(5), W(200), FTDX10_VFO_ALL, FTDX10_TX_ANTS),
-        FRQ_RNG_HF(2, FTDX10_AM_TX_MODES, W(2), W(75), FTDX10_VFO_ALL, FTDX10_TX_ANTS),   /* AM class */
-        FRQ_RNG_6m(2, FTDX10_OTHER_TX_MODES, W(5), W(200), FTDX10_VFO_ALL, FTDX10_TX_ANTS),
-        FRQ_RNG_6m(2, FTDX10_AM_TX_MODES, W(2), W(75), FTDX10_VFO_ALL, FTDX10_TX_ANTS),   /* AM class */
-        FRQ_RNG_4m_REGION2(FTDX10_OTHER_TX_MODES, W(5), W(200), FTDX10_VFO_ALL, FTDX10_TX_ANTS),
-        FRQ_RNG_4m_REGION2(FTDX10_AM_TX_MODES, W(2), W(75), FTDX10_VFO_ALL, FTDX10_TX_ANTS),   /* AM class */
+        FRQ_RNG_HF(2, FTX1_OTHER_TX_MODES, W(5), W(100), FTX1_VFOS, FTDX10_TX_ANTS),
+        FRQ_RNG_HF(2, FTDX10_AM_TX_MODES, W(5), W(25), FTX1_VFOS, FTDX10_TX_ANTS),   /* AM class */
+        FRQ_RNG_6m(2, FTX1_OTHER_TX_MODES, W(5), W(100), FTX1_VFOS, FTDX10_TX_ANTS),
+        FRQ_RNG_6m(2, FTDX10_AM_TX_MODES, W(5), W(25), FTX1_VFOS, FTDX10_TX_ANTS),   /* AM class */
 
+        {MHz(144), MHz(148), FTX1_OTHER_TX_MODES, W(5), W(50), FTX1_VFOS, FTDX10_TX_ANTS},
+        {MHz(144), MHz(148), FTDX10_AM_TX_MODES, W(5), W(13), FTX1_VFOS, FTDX10_TX_ANTS},
+        {MHz(430), MHz(450), FTX1_OTHER_TX_MODES, W(5), W(50), FTX1_VFOS, FTDX10_TX_ANTS},
+        {MHz(430), MHz(450), FTDX10_AM_TX_MODES, W(5), W(13), FTX1_VFOS, FTDX10_TX_ANTS},
         RIG_FRNG_END,
     },
 
@@ -418,13 +427,15 @@ const struct rig_caps ftx1_caps =
 
     /* mode/filter list, remember that order matters! */
     .filters =            {
-        {FTDX10_CW_RTTY_PKT_RX_MODES,  Hz(600)},   /* Normal CW, RTTY, PKT/USER */
-        {FTDX10_CW_RTTY_PKT_RX_MODES,  Hz(300)},    /* Narrow CW, RTTY, PKT/USER */
-        {FTDX10_CW_RTTY_PKT_RX_MODES,  Hz(2400)},   /* Wide   CW, RTTY, PKT/USER */
-        {FTDX10_CW_RTTY_PKT_RX_MODES,  Hz(1200)},   /* Normal CW, RTTY, PKT/USER */
-        {RIG_MODE_SSB,                 Hz(2400)},   /* Normal SSB */
+        {RIG_MODE_CW | RIG_MODE_CWR | RIG_MODE_RTTY | RIG_MODE_RTTYR, Hz(500)},
+        {RIG_MODE_CW | RIG_MODE_CWR | RIG_MODE_RTTY | RIG_MODE_RTTYR, Hz(300)},
+        {RIG_MODE_CW | RIG_MODE_CWR | RIG_MODE_RTTY | RIG_MODE_RTTYR, Hz(2400)},
+        {RIG_MODE_PKTUSB | RIG_MODE_PKTLSB, Hz(3200)},
+        {RIG_MODE_PKTUSB | RIG_MODE_PKTLSB, Hz(1200)},
+        {RIG_MODE_PKTUSB | RIG_MODE_PKTLSB, Hz(4000)},
+        {RIG_MODE_SSB,                 Hz(3000)},   /* Normal SSB */
         {RIG_MODE_SSB,                 Hz(1800)},   /* Narrow SSB */
-        {RIG_MODE_SSB,                 Hz(3000)},   /* Wide   SSB */
+        {RIG_MODE_SSB,                 Hz(4000)},   /* Wide SSB */
         {RIG_MODE_AM,                  Hz(9000)},   /* Normal AM  */
         {RIG_MODE_AMN,                 Hz(6000)},   /* Narrow AM  */
         {RIG_MODE_FM | RIG_MODE_PKTFM, Hz(16000)},  /* Normal FM  */
@@ -433,11 +444,6 @@ const struct rig_caps ftx1_caps =
 
         RIG_FLT_END,
     },
-
-    .ext_tokens =         ftdx10_ext_tokens,
-    .extlevels =          ftdx10_ext_levels,
-
-    .priv =               &ftdx10_priv_caps,
 
     .rig_init =           newcat_init,
     .rig_cleanup =        newcat_cleanup,
@@ -489,8 +495,6 @@ const struct rig_caps ftx1_caps =
     .get_trn =            newcat_get_trn,
     .set_channel =        newcat_set_channel,
     .get_channel =        newcat_get_channel,
-    .set_ext_level =      newcat_set_ext_level,
-    .get_ext_level =      newcat_get_ext_level,
     .send_morse =         newcat_send_morse,
     .set_clock =          newcat_set_clock,
     .get_clock =          newcat_get_clock,

@@ -24,8 +24,9 @@ namespace wkjtx {
 // Compare two version strings ("1.3.0", "v1.4", "1.4.0-rc2").
 // Returns <0 if a is older than b, 0 if equal, >0 if a is newer.
 // A release-candidate suffix sorts BEFORE the plain release of the
-// same numbers: 1.4.0-rc1 < 1.4.0.
-int compareVersions (QString const & a, QString const & b);
+// same numbers: 1.4.0-rc1 < 1.4.0. Build metadata is ignored.
+// Invalid input returns 0 and sets valid to false when provided.
+int compareVersions (QString const & a, QString const & b, bool * valid = nullptr);
 
 class UpdateChecker : public QObject
 {
@@ -35,13 +36,13 @@ public:
   // currentVersion is the running build's version string, e.g. "1.3.0";
   // it is injected rather than read from revision_utils so this module
   // stays linkable on its own (tests, standalone build).
+  // An injected network manager must outlive the checker.
   explicit UpdateChecker (QString const & currentVersion,
-                          QObject * parent = nullptr);
+                          QObject * parent = nullptr,
+                          QNetworkAccessManager * networkManager = nullptr);
   ~UpdateChecker () override;
 
-  // Starts a check. userInitiated only travels back out through the
-  // signals so the UI can stay silent for the automatic startup check
-  // and talk for the menu-driven one.
+  // A manual check shares any in-flight request and receives its result.
   void check (bool userInitiated);
 
   bool busy () const { return inFlight_; }
@@ -56,6 +57,7 @@ private:
   QString currentVersion_;
   QNetworkAccessManager * nam_ {nullptr};
   bool inFlight_ {false};
+  bool userInitiated_ {false};
 };
 
 } // namespace wkjtx

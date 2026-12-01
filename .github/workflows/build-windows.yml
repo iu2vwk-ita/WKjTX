@@ -65,6 +65,7 @@ jobs:
             mingw-w64-x86_64-boost
             mingw-w64-x86_64-libusb
             mingw-w64-x86_64-nsis
+            mingw-w64-x86_64-openssl
 
       - name: Build JTDX-Hamlib (static)
         run: |
@@ -87,7 +88,10 @@ jobs:
           WS=$(cygpath -u "${GITHUB_WORKSPACE}")
           cd jtdx-source
           mkdir -p build-wkjtx && cd build-wkjtx
+          release_tag=
+          if [ "$GITHUB_REF_TYPE" = tag ]; then release_tag="${GITHUB_REF_NAME}"; fi
           cmake -G Ninja \
+            -DWKJTX_RELEASE_TAG="$release_tag" \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_PREFIX_PATH="${WS}/build-artifacts/hamlib" \
             -DCMAKE_INSTALL_PREFIX="${WS}/build-artifacts/wkjtx" \
@@ -103,10 +107,11 @@ jobs:
           ninja
 
       - name: Run WKjTX unit tests
+        env:
+          QT_QPA_PLATFORM: offscreen
         run: |
           cd jtdx-source/build-wkjtx
-          ctest --output-on-failure --test-dir wkjtx/tests || echo "Tests location may vary"
-        continue-on-error: true
+          ctest --no-tests=error --output-on-failure --test-dir wkjtx/tests
 
       - name: Package NSIS installer
         if: startsWith(github.ref, 'refs/tags/v')
@@ -120,7 +125,7 @@ jobs:
         with:
           name: wkjtx-windows-installer
           path: jtdx-source/build-wkjtx/wkjtx-*.exe
-          if-no-files-found: warn
+          if-no-files-found: error
 
       - name: Upload executable artifact
         uses: actions/upload-artifact@v4

@@ -586,6 +586,7 @@ static const struct icom_addr icom_addr_list[] =
     {RIG_MODEL_IC7000, 0x70},
     {RIG_MODEL_IC7100, 0x88},
     {RIG_MODEL_IC7200, 0x76},
+    {RIG_MODEL_IC7300MK2, 0xb6},
     {RIG_MODEL_IC7610, 0x98},
     {RIG_MODEL_IC7700, 0x74},
     {RIG_MODEL_PERSEUS, 0xE1},
@@ -2080,6 +2081,7 @@ int icom_set_mode_with_data(RIG *rig, vfo_t vfo, rmode_t mode,
     int filter_byte = rig->caps->rig_model == RIG_MODEL_IC7100
                       || rig->caps->rig_model == RIG_MODEL_IC7200
                       || rig->caps->rig_model == RIG_MODEL_IC7300
+                      || rig->caps->rig_model == RIG_MODEL_IC7300MK2
                       || rig->caps->rig_model == RIG_MODEL_IC7600
                       || rig->caps->rig_model == RIG_MODEL_IC7610
                       || rig->caps->rig_model == RIG_MODEL_IC7700
@@ -9548,6 +9550,7 @@ DECLARE_INITRIG_BACKEND(icom)
     rig_register(&ic7100_caps);
     rig_register(&ic7200_caps);
     rig_register(&ic7300_caps);
+    rig_register(&ic7300mk2_caps);
     rig_register(&ic7610_caps);
     rig_register(&ic781_caps);
     rig_register(&ic707_caps);

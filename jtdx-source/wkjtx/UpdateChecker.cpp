@@ -6,8 +6,10 @@
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QRegularExpression>
 #include <QStringList>
 #include <QUrl>
+#include <QVector>
 
 namespace wkjtx {
 
@@ -23,35 +25,57 @@ constexpr int kTimeoutMs = 15000;
 struct ParsedVersion
 {
   QVector<int> numbers;
-  QString      preRelease;   // empty for a plain release
+  QStringList preRelease;
 };
 
-ParsedVersion parseVersion (QString const & raw)
+bool parseVersion (QString const & raw, ParsedVersion & version)
 {
-  ParsedVersion v;
-  QString s = raw.trimmed ();
-  if (s.startsWith ('v') || s.startsWith ('V')) s = s.mid (1);
+  static QRegularExpression const pattern {
+      QStringLiteral (R"(\A[vV]?([0-9]+(?:\.[0-9]+)*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\z)")};
+  auto const match = pattern.match (raw.trimmed ());
+  if (!match.hasMatch ()) return false;
 
-  int const dash = s.indexOf ('-');
-  if (dash >= 0) {
-    v.preRelease = s.mid (dash + 1);
-    s = s.left (dash);
-  }
-
-  for (QString const & part : s.split ('.')) {
+  for (QString const & part : match.captured (1).split ('.')) {
     bool ok = false;
-    int const n = part.toInt (&ok);
-    v.numbers.append (ok ? n : 0);
+    int const number = part.toInt (&ok);
+    if (!ok) return false;
+    version.numbers.append (number);
   }
-  return v;
+
+  QString const preRelease = match.captured (2);
+  if (preRelease.isEmpty ()) return true;
+  // The build system uses "rc10". Compare it like "rc.10".
+  static QRegularExpression const rcPattern {
+      QStringLiteral (R"(\Arc([0-9]+)\z)"), QRegularExpression::CaseInsensitiveOption};
+  auto const rc = rcPattern.match (preRelease);
+  version.preRelease = rc.hasMatch ()
+      ? QStringList {QStringLiteral ("rc"), rc.captured (1)}
+      : preRelease.split ('.');
+  return true;
+}
+
+int compareIdentifier (QString const & a, QString const & b)
+{
+  static QRegularExpression const digits {QStringLiteral (R"(\A0*([0-9]+)\z)")};
+  auto const numberA = digits.match (a);
+  auto const numberB = digits.match (b);
+  if (numberA.hasMatch () != numberB.hasMatch ()) return numberA.hasMatch () ? -1 : 1;
+  if (!numberA.hasMatch ()) return QString::compare (a, b, Qt::CaseInsensitive);
+
+  QString const x = numberA.captured (1);
+  QString const y = numberB.captured (1);
+  if (x.size () != y.size ()) return x.size () < y.size () ? -1 : 1;
+  return QString::compare (x, y);
 }
 
 } // namespace
 
-int compareVersions (QString const & a, QString const & b)
+int compareVersions (QString const & a, QString const & b, bool * valid)
 {
-  ParsedVersion const va = parseVersion (a);
-  ParsedVersion const vb = parseVersion (b);
+  ParsedVersion va, vb;
+  bool const parsed = parseVersion (a, va) && parseVersion (b, vb);
+  if (valid) *valid = parsed;
+  if (!parsed) return 0;
 
   int const n = qMax (va.numbers.size (), vb.numbers.size ());
   for (int i = 0; i < n; ++i) {
@@ -65,21 +89,27 @@ int compareVersions (QString const & a, QString const & b)
   bool const preA = !va.preRelease.isEmpty ();
   bool const preB = !vb.preRelease.isEmpty ();
   if (preA != preB) return preA ? -1 : 1;
-  if (preA && preB) return QString::compare (va.preRelease, vb.preRelease,
-                                             Qt::CaseInsensitive);
-  return 0;
+  if (!preA) return 0;
+  int const shared = qMin (va.preRelease.size (), vb.preRelease.size ());
+  for (int i = 0; i < shared; ++i) {
+    int const order = compareIdentifier (va.preRelease[i], vb.preRelease[i]);
+    if (order != 0) return order;
+  }
+  return va.preRelease.size () - vb.preRelease.size ();
 }
 
-UpdateChecker::UpdateChecker (QString const & currentVersion, QObject * parent)
+UpdateChecker::UpdateChecker (QString const & currentVersion, QObject * parent,
+                              QNetworkAccessManager * networkManager)
   : QObject {parent}
   , currentVersion_ {currentVersion}
-  , nam_ {new QNetworkAccessManager {this}}
+  , nam_ {networkManager ? networkManager : new QNetworkAccessManager {this}}
 {}
 
 UpdateChecker::~UpdateChecker () = default;
 
 void UpdateChecker::check (bool userInitiated)
 {
+  if (userInitiated) userInitiated_ = true;
   if (inFlight_) return;
 
   QNetworkRequest req {QUrl {QString::fromLatin1 (kLatestReleaseUrl)}};
@@ -100,9 +130,11 @@ void UpdateChecker::check (bool userInitiated)
   timeout->start (kTimeoutMs);
 
   connect (reply, &QNetworkReply::finished, this,
-           [this, reply, userInitiated] {
+           [this, reply] {
     reply->deleteLater ();
+    bool const userInitiated = userInitiated_;
     inFlight_ = false;
+    userInitiated_ = false;
 
     if (reply->error () != QNetworkReply::NoError) {
       emit checkFailed (reply->errorString (), userInitiated);
@@ -124,13 +156,24 @@ void UpdateChecker::check (bool userInitiated)
       return;
     }
 
+    bool valid = false;
+    int const order = compareVersions (currentVersion_, tag, &valid);
+    if (!valid) {
+      emit checkFailed (tr ("invalid version number in update check"), userInitiated);
+      return;
+    }
+
     QString url = o.value (QStringLiteral ("html_url")).toString ();
-    if (url.isEmpty ()) {
+    QUrl const releaseUrl {url};
+    if (releaseUrl.scheme () != QStringLiteral ("https")
+        || releaseUrl.host () != QStringLiteral ("github.com")
+        || !releaseUrl.path ().startsWith (QStringLiteral ("/iu2vwk-ita/WKjTX/releases/"),
+                                            Qt::CaseInsensitive)) {
       url = QStringLiteral ("https://github.com/iu2vwk-ita/WKjTX/releases");
     }
     QString const notes = o.value (QStringLiteral ("body")).toString ();
 
-    if (compareVersions (currentVersion_, tag) < 0) {
+    if (order < 0) {
       emit updateAvailable (tag, url, notes, userInitiated);
     } else {
       emit upToDate (currentVersion_, userInitiated);

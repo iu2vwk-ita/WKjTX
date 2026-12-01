@@ -1,12 +1,31 @@
 # WKjTX
 
-**Weak-signal HF digital modes for Windows.** WKjTX 1.3 is a freeware
+**Weak-signal digital modes for Windows and Linux.** WKjTX 1.5 is a freeware
 fork of [JTDX](https://sourceforge.net/p/jtdx/), itself forked from
 [WSJT-X](https://wsjt.sourceforge.io/wsjtx.html) (K1JT). It speaks
 FT8, FT4, JT65, JT9, JT9+JT65, T10 and WSPR-2 — same decoders, same
 operating modes as upstream.
 
-## What's new in 1.3 — Hamlib REST API · Radio quick-switch · Auto-call
+## What's new in 1.5
+
+- **Check for updates** — *Help → Check for updates...*, plus an
+  optional check at startup. Results appear in the status bar. A request
+  to the GitHub Releases API contains only the application identifier.
+- **Club Log real-time upload** — Settings → Reporting → Club Log.
+  Enter your e-mail, an application password, the destination callsign
+  and the API key for your WKjTX distribution. Automatic mode sends
+  individual QSOs as you log them. Use **File → Upload pending QSOs**
+  for an individual retry or an ADIF export of the backlog.
+
+  ![Club Log settings — Enable checkbox, E-mail, Password, Log callsign, API Key and Club Log mode set to Automatic](docs/screenshots/v1.4.0-clublog-settings.png)
+
+  The Enable box stays greyed out until e-mail, password and API key
+  are filled in. The help button explains how to create an application
+  password. Club Log issues API keys to software developers.
+- **Yaesu FTX-1 CAT** uses the radio's own command and reply formats.
+- **Windows runtime** includes the OpenSSL DLLs required for HTTPS.
+
+## Earlier features
 
 ### qrz.com Logbook upload + download
 
@@ -48,24 +67,6 @@ Right-click for optional 10-min auto-sync install.
   companion tools (Stream Deck plugin, external keyers).
 - **UPDATE DATA TLS fix** — one-click refresh works on fresh
   portable installs again.
-
-### What's new in 1.4 (in development)
-
-- **Check for updates** — *Help → Check for updates...*, plus an
-  optional silent check at startup. The portable zip never updates
-  itself, so this is the only thing that tells you a new release
-  exists. One unauthenticated GET to the GitHub Releases API; nothing
-  about your station leaves the PC.
-- **Club Log real-time upload** — Settings → Reporting → Club Log.
-  E-mail, application password, log callsign and API key; every logged
-  QSO is posted to Club Log as you make it, with the same
-  Automatic / Manual queue behaviour as qrz.com and eQSL.
-
-  ![Club Log settings — Enable checkbox, E-mail, Password, Log callsign, API Key and Club Log mode set to Automatic](docs/screenshots/v1.4.0-clublog-settings.png)
-
-  The Enable box stays greyed out until e-mail, password and API key
-  are all filled in, and the `?` button explains where to get the
-  application password and the API key.
 
 ### What's new in 1.3
 
@@ -133,9 +134,10 @@ Right-click for optional 10-min auto-sync install.
   (default warm dark), **Amber Night** (deeper black), **Amber High
   Contrast**, **Native** (OS default style) and **Dark (legacy JTDX)**.
   The active theme is persisted across sessions.
-- **Hamlib updater** opens the JTDX SourceForge Hamlib directory in
-  your browser — manual drop-in of `libhamlib-5.dll` with an
-  automatic `_old` backup slot.
+- **Update Hamlib** checks the WKjTX site for a newer Windows release and
+  verifies its SHA-256 checksum. It opens the installer after confirmation
+  or extracts the portable build into a new folder alongside the existing
+  copy. Each WKjTX build includes its compatible Hamlib.
 
 Planned in later releases: per-profile log routing, third outgoing UDP
 port. FT2 is on hold — see

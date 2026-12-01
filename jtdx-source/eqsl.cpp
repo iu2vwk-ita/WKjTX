@@ -141,6 +141,10 @@ void EQSL::work()
 //    printf ("eqsl upload request:%s\n",myadif.toStdString().c_str());
     QNetworkRequest request(url);
     reply = networkManager->get(request);
+    auto * const current = reply;
+    QTimer::singleShot (15000, current, [current] {
+        if (current->isRunning ()) current->abort ();
+    });
 //    printf ("sent\n");
 }
 

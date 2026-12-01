@@ -19,6 +19,7 @@
 #include <QStandardPaths>
 #include <QStringList>
 #include <QLockFile>
+#include <QTimer>
 
 #if QT_VERSION >= 0x050200
 #include <QCommandLineParser>
@@ -37,6 +38,7 @@
 #include "commons.h"
 #include "lib/init_random_seed.h"
 #include "wkjtx/ThemeManager.hpp"
+#include "wkjtx/TimeSync.hpp"
 
 namespace
 {
@@ -90,6 +92,10 @@ namespace
 int main(int argc, char *argv[])
 {
 #if defined(Q_OS_WIN)
+  if (argc == 2 && std::string {argv[1]} == "--sync-system-clock") {
+    QCoreApplication clockHelper {argc, argv};
+    return wkjtx::TimeSyncManager::runClockSyncHelper ();
+  }
   if (AttachConsole(ATTACH_PARENT_PROCESS)) {
     freopen("CONOUT$", "w", stdout);
     freopen("CONOUT$", "w", stderr);
@@ -367,6 +373,10 @@ int main(int argc, char *argv[])
 
         MainWindow w(multiple, &settings, &mem_jtdxjt9, downSampleFactor, new QNetworkAccessManager {&a}, env);
         w.show();
+#ifdef Q_OS_WIN
+        if (result != 1337 && !QStandardPaths::isTestModeEnabled ())
+          QTimer::singleShot (0, &w, &MainWindow::promptStartupClockSync);
+#endif
 
         QObject::connect (&a, SIGNAL (lastWindowClosed()), &a, SLOT (quit()));
         result = a.exec();

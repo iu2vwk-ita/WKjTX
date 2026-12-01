@@ -1,7 +1,7 @@
 #ifndef WKJTX_UPLOAD_QUEUE_HPP
 #define WKJTX_UPLOAD_QUEUE_HPP
 
-// UploadQueue — persistent FIFO of pending qrz.com / eQSL uploads.
+// Persistent queue for QRZ, eQSL and Club Log uploads.
 //
 // v1.2.0. Each entry survives app restart via a JSON file at
 // %LOCALAPPDATA%/WKjTX/upload_queue.json. The dispatcher pushes new
@@ -12,6 +12,7 @@
 #include <QObject>
 #include <QString>
 #include <QDateTime>
+#include <QJsonArray>
 #include <QVector>
 
 namespace wkjtx {
@@ -32,6 +33,8 @@ struct QueuedUpload
     QString       band;
     QString       mode;
     QDateTime     qsoDate;
+    QString       clubLogCallsign; // empty on legacy rows with unknown destination
+    QString       clubLogAccount;  // one-way identifier; never store credentials here
     int           attempts {0};
     QString       lastError;
     QDateTime     lastAttempt;  // null if never attempted (manual mode)
@@ -65,8 +68,8 @@ public:
     int size () const { return entries_.size (); }
     bool isEmpty () const { return entries_.isEmpty (); }
 
-    // Wipe everything (user confirmed "Discard").
-    void clear ();
+    // Clear only QRZ and eQSL when the operator confirms at shutdown.
+    void clearFlushable ();
 
 signals:
     // Fired on any mutation so UIs can refresh.
@@ -74,9 +77,13 @@ signals:
 
 private:
     void load ();
-    void save () const;
+    bool save (bool clubLog) const;
 
-    QString  path_;
+    QString path_;
+    QString clubLogPath_;
+    QJsonArray unknownEntries_;
+    bool clubLogWritable_ {true};
+    bool sharedWritable_ {true};
     QVector<QueuedUpload> entries_;
     int next_id_ {1};
 };

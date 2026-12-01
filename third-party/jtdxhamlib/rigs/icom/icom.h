@@ -444,6 +444,7 @@ extern const struct rig_caps ic7000_caps;
 extern const struct rig_caps ic7100_caps;
 extern const struct rig_caps ic7200_caps;
 extern const struct rig_caps ic7300_caps;
+extern const struct rig_caps ic7300mk2_caps;
 extern const struct rig_caps ic781_caps;
 extern const struct rig_caps ic820h_caps;
 extern const struct rig_caps ic821h_caps;

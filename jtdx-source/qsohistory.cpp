@@ -392,7 +392,7 @@ void QsoHistory::rx(QString const& callsign,int freq)
     }
 }
 
-void QsoHistory::message(QString const& callsign, Status status, int priority, QString const& param, QString const& tyyp, QString const& continent, QString const& mpx, unsigned time, QString const& rep, int freq, QString const& mode)
+void QsoHistory::message(QString const& callsign, Status status, int priority, QString const& param, QString const& tyyp, QString const& continent, QString const& mpx, unsigned time, QString const& rep, int freq, QString const& mode, TxAttempt attempt)
 {
     if (_working)
     {
@@ -446,8 +446,14 @@ void QsoHistory::message(QString const& callsign, Status status, int priority, Q
                     t.status = RCQ;
                     t.srx_c = RCQ;
                   }
-                  if (status == t.stx_c) { if (t.tx == freq) t.count += 1;}
-                  else {
+                  if (status == t.stx_c) {
+                    // A Hound retry can move to a different tone. A restart
+                    // within the same slot is still part of that attempt.
+                    if (attempt == TxAttempt::HoundStart
+                        || (attempt == TxAttempt::Normal && t.tx == freq)) {
+                      ++t.count;
+                    }
+                  } else {
                     t.count = 1;
                   }
                   _CQ.count = 0;
